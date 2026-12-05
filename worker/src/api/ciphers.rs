@@ -393,12 +393,39 @@ async fn list_ciphers(
     )
 }
 
+/// Clients send either a bare cipher (personal) or `{cipher, collectionIds}`
+/// (`/ciphers/create` and `/ciphers/admin`, used for organisation items).
+fn parse_create(mut body: Value) -> Result<CipherData, Denied> {
+    let bad = |e: serde_json::Error| deny(StatusCode::UNPROCESSABLE_ENTITY, &format!("invalid cipher: {e}"));
+    let wrapper = body.get("cipher").or_else(|| body.get("Cipher")).is_some();
+    if !wrapper {
+        return serde_json::from_value(body).map_err(bad);
+    }
+    let ids = body
+        .get_mut("collectionIds")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    let inner = match body.get_mut("cipher") {
+        Some(v) => v.take(),
+        None => body["Cipher"].take(),
+    };
+    let mut data: CipherData = serde_json::from_value(inner).map_err(bad)?;
+    if !ids.is_null() {
+        data.collection_ids = Some(serde_json::from_value(ids).map_err(bad)?);
+    }
+    Ok(data)
+}
+
 #[worker::send]
 async fn post_cipher(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
-    Json(body): Json<CipherData>,
+    Json(raw): Json<Value>,
 ) -> impl IntoResponse {
+    let body = match parse_create(raw) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let access = match access::load_access(&state, &headers.user.uuid).await {
         Ok(a) => a,
         Err(e) => return e,

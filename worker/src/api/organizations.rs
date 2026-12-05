@@ -173,6 +173,8 @@ struct CreateOrganization {
     key: Option<String>,
     #[serde(default)]
     keys: Option<KeyPair>,
+    #[serde(default, rename = "collectionName")]
+    collection_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +207,12 @@ async fn post_organization(
     m.access_all = 1;
     if m.save(&state.db).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save membership");
+    }
+    if let Some(name) = body.collection_name.filter(|n| !n.is_empty()) {
+        let col = crate::db::models::Collection::new(org.uuid.clone(), name);
+        if col.save(&state.db).await.is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
+        }
     }
     (StatusCode::OK, Json(organization_json(&org)))
 }
