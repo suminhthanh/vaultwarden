@@ -2,16 +2,13 @@ use axum::{Json, Router, extract::State as AxumState, http::StatusCode, response
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::api::ciphers::cipher_to_json_with_attachments_and_folder;
+use crate::api::ciphers::cipher_response;
 use crate::api::collections::collection_to_json_for;
 use crate::api::folders::folder_to_json;
 use crate::api::organizations::membership_json;
 use crate::api::sends::send_json;
 use crate::auth::Headers;
-use crate::db::models::{
-    Cipher, CipherCollection, Collection, Favorite, Folder, FolderCipher, Membership, OrgPolicy,
-    Organization, Send, TwoFactor, UserCollection,
-};
+use crate::db::models::{Cipher, Collection, Folder, Membership, OrgPolicy, Organization, Send, TwoFactor};
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/sync", get(get_sync))
@@ -62,28 +59,28 @@ async fn get_sync(AxumState(state): AxumState<AppState>, headers: Headers) -> im
     let user = &headers.user;
 
     let folders = Folder::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();
-    let ciphers = Cipher::find_visible_to_user(&state.db, &user.uuid).await.unwrap_or_default();
-    let favorite_uuids: std::collections::HashSet<String> = Favorite::cipher_uuids_for_user(&state.db, &user.uuid)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-
+    let access = match crate::access::load_access(&state, &user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let ciphers = match Cipher::find_visible(&state.db, &access).await {
+        Ok(c) => c,
+        Err(_) => return crate::access::db_error(),
+    };
     let memberships = Membership::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();
-    let user_acls = UserCollection::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();
     let mut organizations_json = Vec::new();
     let mut collections_json: Vec<Value> = Vec::new();
     let mut policies_json: Vec<Value> = Vec::new();
-    for m in &memberships {
+    // Nothing about an organisation is sent until the membership is confirmed.
+    for m in memberships.iter().filter(|m| m.status == crate::access::CONFIRMED) {
         let org_name = match Organization::find_by_uuid(&state.db, &m.org_uuid).await {
             Ok(Some(o)) => o.name,
             _ => "(unknown)".to_owned(),
         };
         organizations_json.push(membership_json(m, &org_name));
         if let Ok(cs) = Collection::find_by_org(&state.db, &m.org_uuid).await {
-            for c in cs.iter() {
-                let acl = user_acls.iter().find(|a| a.collection_uuid == c.uuid);
-                collections_json.push(collection_to_json_for(c, m.atype, acl));
+            for c in cs.iter().filter(|c| access.collection_in_sync(c)) {
+                collections_json.push(collection_to_json_for(c, &access));
             }
         }
         if let Ok(ps) = OrgPolicy::find_by_org(&state.db, &m.org_uuid).await {
@@ -92,26 +89,9 @@ async fn get_sync(AxumState(state): AxumState<AppState>, headers: Headers) -> im
     }
 
     let folders_json: Vec<Value> = folders.iter().map(folder_to_json).collect();
-    let user_folder_ids: std::collections::HashSet<String> =
-        folders.iter().map(|f| f.uuid.clone()).collect();
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ciphers.len());
     for c in &ciphers {
-        let coll_ids = if c.organization_uuid.is_some() {
-            CipherCollection::list_by_cipher(&state.db, &c.uuid).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let folder_id = match FolderCipher::list_by_cipher(&state.db, &c.uuid).await {
-            Ok(ids) => ids.into_iter().find(|id| user_folder_ids.contains(id)),
-            Err(_) => None,
-        };
-        ciphers_json.push(cipher_to_json_with_attachments_and_folder(
-            &state,
-            c,
-            favorite_uuids.contains(&c.uuid),
-            &coll_ids,
-            folder_id.as_deref(),
-        ).await);
+        ciphers_json.push(cipher_response(&state, &access, c).await);
     }
 
     let sends = Send::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();

@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::ciphers::cipher_to_json;
-use crate::auth::Headers;
-use crate::db::models::{Attachment, Cipher, Favorite};
+use crate::access;
+use crate::api::ciphers::{cipher_response, load_cipher};
+use crate::auth::{AttachmentFileClaims, Headers};
+use crate::db::models::{Attachment, Cipher};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -71,7 +72,14 @@ fn r2_key(cipher_id: &str, attachment_id: &str) -> String {
 
 pub(crate) fn attachment_json(state: &AppState, a: &Attachment) -> Value {
     let host = state.env_var("DOMAIN").unwrap_or_default();
-    let url = format!("{host}/api/ciphers/{}/attachment/{}/file", a.cipher_uuid, a.id);
+    // Official clients fetch this URL without an Authorization header, so it
+    // carries a short-lived token bound to this one file. Responses that include
+    // it are only built for callers who may read the cipher.
+    let mut url = format!("{host}/api/ciphers/{}/attachment/{}/file", a.cipher_uuid, a.id);
+    let claims = AttachmentFileClaims::new(&state.keys, a.cipher_uuid.clone(), a.id.clone());
+    if let Ok(token) = state.keys.encode(&claims) {
+        url = format!("{url}?token={token}");
+    }
     json!({
         "Object": "attachment",
         "Id": a.id,
@@ -92,17 +100,17 @@ fn format_size(bytes: i64) -> String {
     else { format!("{:.2} GB", n / (KB * KB * KB)) }
 }
 
-async fn load_owned_cipher(
+/// Same rules as the cipher itself: reading needs access, changing needs write access.
+async fn load_attachment_cipher(
     state: &AppState,
     headers: &Headers,
     cipher_id: &str,
+    write: bool,
 ) -> Result<Cipher, Response> {
-    let cipher = Cipher::find_by_uuid(&state.db, cipher_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Cipher not found"))?;
-    if cipher.user_uuid.as_deref() != Some(headers.user.uuid.as_str()) {
-        return Err(err_json(StatusCode::NOT_FOUND, "Cipher not found"));
+    let access = access::load_access(state, &headers.user.uuid).await.map_err(IntoResponse::into_response)?;
+    let (cipher, _, flags) = load_cipher(state, &access, cipher_id).await.map_err(IntoResponse::into_response)?;
+    if write && !flags.write() {
+        return Err(err_json(StatusCode::FORBIDDEN, "Cipher is not write accessible"));
     }
     Ok(cipher)
 }
@@ -128,7 +136,7 @@ async fn post_attachment_v2(
     Path(cipher_id): Path<String>,
     Json(body): Json<AttachmentRequestData>,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
+    let cipher = match load_attachment_cipher(&state, &headers, &cipher_id, true).await {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -155,14 +163,17 @@ async fn post_attachment_v2(
     let host = state.env_var("DOMAIN").unwrap_or_default();
     let upload_url = format!("{host}/api/ciphers/{}/attachment/{}", cipher.uuid, attachment_id);
     let response_key = if body.admin_request.unwrap_or(false) { "cipherMiniResponse" } else { "cipherResponse" };
-    let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
+    let cipher_json = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => cipher_response(&state, &a, &cipher).await,
+        Err(e) => return e.into_response(),
+    };
 
     Json(json!({
         "Object": "attachment-fileUpload",
         "AttachmentId": attachment_id,
         "Url": upload_url,
         "FileUploadType": 0,
-        response_key: cipher_to_json(&cipher, favorite),
+        response_key: cipher_json,
     }))
     .into_response()
 }
@@ -174,7 +185,7 @@ async fn upload_attachment(
     Path((cipher_id, attachment_id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
+    let cipher = match load_attachment_cipher(&state, &headers, &cipher_id, true).await {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -220,6 +231,7 @@ async fn upload_attachment(
     if state.attachments.put(key, bytes).execute().await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to upload to R2");
     }
+    let _touch = cipher.clone().save(&state.db).await;
     crate::api::events::log_cipher_event(
         &state,
         crate::api::events::event_type::CIPHER_ATTACHMENT_CREATED,
@@ -255,7 +267,7 @@ async fn get_attachment(
     headers: Headers,
     Path((cipher_id, attachment_id)): Path<(String, String)>,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
+    let cipher = match load_attachment_cipher(&state, &headers, &cipher_id, false).await {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -268,15 +280,41 @@ async fn get_attachment(
     Json(attachment_json(&state, &attachment)).into_response()
 }
 
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
 #[worker::send]
 async fn download_attachment_file(
     AxumState(state): AxumState<AppState>,
-    headers: Headers,
     Path((cipher_id, attachment_id)): Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<FileQuery>,
+    request: Request,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
-        Ok(c) => c,
-        Err(e) => return e,
+    let cipher = if let Some(token) = q.token {
+        let valid = state
+            .keys
+            .decode::<AttachmentFileClaims>(&token, &AttachmentFileClaims::issuer(&state.keys))
+            .is_ok_and(|c| c.sub == cipher_id && c.fid == attachment_id);
+        if !valid {
+            return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired download token");
+        }
+        match Cipher::find_by_uuid(&state.db, &cipher_id).await {
+            Ok(Some(c)) => c,
+            _ => return err_json(StatusCode::NOT_FOUND, "Cipher not found"),
+        }
+    } else {
+        let mut parts = request.into_parts().0;
+        let headers = match <Headers as axum::extract::FromRequestParts<AppState>>::from_request_parts(&mut parts, &state).await {
+            Ok(h) => h,
+            Err(e) => return e.into_response(),
+        };
+        match load_attachment_cipher(&state, &headers, &cipher_id, false).await {
+            Ok(c) => c,
+            Err(e) => return e,
+        }
     };
     let Ok(Some(attachment)) = Attachment::find_by_id(&state.db, &attachment_id).await else {
         return err_json(StatusCode::NOT_FOUND, "Attachment not found");
@@ -312,7 +350,7 @@ async fn delete_attachment(
     headers: Headers,
     Path((cipher_id, attachment_id)): Path<(String, String)>,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
+    let cipher = match load_attachment_cipher(&state, &headers, &cipher_id, true).await {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -327,6 +365,7 @@ async fn delete_attachment(
     if attachment.delete(&state.db).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete attachment row");
     }
+    let _touch = cipher.clone().save(&state.db).await;
     crate::api::events::log_cipher_event(
         &state,
         crate::api::events::event_type::CIPHER_ATTACHMENT_DELETED,
@@ -374,7 +413,7 @@ async fn share_attachment(
     Path((cipher_id, attachment_id)): Path<(String, String)>,
     Json(body): Json<ShareAttachmentBody>,
 ) -> Response {
-    let cipher = match load_owned_cipher(&state, &headers, &cipher_id).await {
+    let cipher = match load_attachment_cipher(&state, &headers, &cipher_id, true).await {
         Ok(c) => c,
         Err(e) => return e,
     };
