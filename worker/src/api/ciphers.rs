@@ -67,12 +67,23 @@ pub fn routes() -> Router<AppState> {
         .route("/api/ciphers/admin", post(post_cipher))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AttachmentRekey {
+    #[serde(default, rename = "fileName")]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
 /// Wire shape for `/api/ciphers` POST/PUT bodies — Bitwarden client format.
 #[allow(dead_code)]
 #[derive(Deserialize)]
 pub(crate) struct CipherData {
     #[serde(default)]
     pub id: Option<String>,
+    /// `{attachmentId: {fileName, key}}`, sent when attachments are re-keyed.
+    #[serde(default)]
+    pub attachments2: Option<std::collections::HashMap<String, AttachmentRekey>>,
     #[serde(default, rename = "folderId", alias = "folder_id", alias = "folderID")]
     pub folder_id: Option<String>,
     #[serde(default, rename = "organizationId", alias = "organization_id", alias = "organizationID")]
@@ -195,11 +206,6 @@ pub(crate) fn cipher_to_json_full(
 /// Build the full cipher response with attachments resolved through R2's url
 /// shape. Use this from handlers that have an AppState (sync, single-cipher
 /// fetch) so the client gets an immediately-usable Url for each attachment.
-/// Without collections or attachments; the attachment upload response uses it.
-pub(crate) fn cipher_to_json(c: &Cipher, favorite: bool) -> Value {
-    cipher_to_json_inner(c, favorite, &[], None, Value::Null)
-}
-
 pub(crate) async fn cipher_to_json_with_attachments(
     state: &AppState,
     c: &Cipher,
@@ -348,6 +354,22 @@ fn apply_data(cipher: &mut Cipher, d: &CipherData) {
     cipher.reprompt = d.reprompt;
     cipher.key = d.key.clone();
     cipher.data = data_text_for(d);
+}
+
+async fn rekey_attachments(state: &AppState, cipher_uuid: &str, d: &CipherData) {
+    for (id, rekey) in d.attachments2.iter().flatten() {
+        if let Ok(Some(mut a)) = Attachment::find_by_id(&state.db, id).await
+            && a.cipher_uuid == cipher_uuid
+        {
+            if let Some(name) = rekey.file_name.clone() {
+                a.file_name = name;
+            }
+            if let Some(key) = rekey.key.clone() {
+                a.akey = Some(key);
+            }
+            let _save = a.save(&state.db).await;
+        }
+    }
 }
 
 /// The collections an item may be put in: all of `org_id`, all writable by the caller.
@@ -505,6 +527,7 @@ async fn put_cipher(
     if cipher.save(&state.db).await.is_err() {
         return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
     }
+    rekey_attachments(&state, &cipher.uuid, &body).await;
     if let Some(fav) = body.favorite {
         let _result = Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, fav).await;
     }
@@ -748,6 +771,7 @@ async fn apply_share(
     if cipher.save(&state.db).await.is_err() {
         return Err(deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher"));
     }
+    rekey_attachments(state, &cipher.uuid, data).await;
     for c in targets {
         let _set = CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await;
     }
