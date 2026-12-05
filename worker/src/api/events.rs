@@ -90,7 +90,7 @@ async fn org_events(
     axum::extract::Query(q): axum::extract::Query<EventQuery>,
 ) -> impl IntoResponse {
     if crate::access::require(&state, &headers.user.uuid, &org_id, crate::access::Role::Admin).await.is_err() {
-        return err_json(StatusCode::FORBIDDEN, "Admin access required");
+        return err_json(StatusCode::BAD_REQUEST, "Admin access required");
     }
     let (start, end) = default_event_range(&q);
     list(Event::find_by_org_in_range(&state.db, &org_id, &start, &end).await.unwrap_or_default())
@@ -129,7 +129,7 @@ async fn member_events(
     axum::extract::Query(q): axum::extract::Query<EventQuery>,
 ) -> impl IntoResponse {
     if crate::access::require(&state, &headers.user.uuid, &org_id, crate::access::Role::Admin).await.is_err() {
-        return err_json(StatusCode::FORBIDDEN, "Admin access required");
+        return err_json(StatusCode::BAD_REQUEST, "Admin access required");
     }
     let target = match Membership::find_by_uuid(&state.db, &member_id).await {
         Ok(Some(m)) if m.org_uuid == org_id => m,

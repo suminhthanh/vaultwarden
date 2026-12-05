@@ -376,7 +376,7 @@ async fn require_recovery_target(
         _ => return Err(deny(StatusCode::NOT_FOUND, "Member not found")),
     };
     if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
-        return Err(deny(StatusCode::FORBIDDEN, "No permission to recover this account"));
+        return Err(deny(StatusCode::BAD_REQUEST, "No permission to recover this account"));
     }
     // Policy type 8 = ResetPassword.
     let enabled = crate::db::models::OrgPolicy::find_by_org_and_type(&state.db, org_id, 8)
@@ -444,7 +444,7 @@ async fn invite(
         return err_json(StatusCode::BAD_REQUEST, "Invalid type");
     };
     if new_type != TYPE_USER && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can invite Managers, Admins or Owners");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can invite Managers, Admins or Owners");
     }
     if let Err(e) = check_targets(&state, &org_id, body.collections.as_deref(), body.groups.as_deref()).await {
         return e;
@@ -580,7 +580,7 @@ async fn accept(
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
     if m.user_uuid != headers.user.uuid {
-        return err_json(StatusCode::FORBIDDEN, "Only the invited user may accept");
+        return err_json(StatusCode::BAD_REQUEST, "Only the invited user may accept");
     }
     if m.status != STATUS_INVITED {
         return err_json(StatusCode::BAD_REQUEST, "Invite already accepted or confirmed");
@@ -639,7 +639,7 @@ async fn confirm(
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
     if m.atype != TYPE_USER && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can confirm Managers, Admins or Owners");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can confirm Managers, Admins or Owners");
     }
     if body.key.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Key is not set");
@@ -1072,10 +1072,10 @@ async fn update_member(
     };
     let privileged = |t: i32| t != TYPE_USER;
     if new_type != m.atype && (privileged(m.atype) || privileged(new_type)) && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can grant and remove Manager, Admin or Owner privileges");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can grant and remove Manager, Admin or Owner privileges");
     }
     if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can edit Owner users");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can edit Owner users");
     }
     if new_type != TYPE_OWNER && is_last_owner(&state, &m).await {
         return err_json(StatusCode::BAD_REQUEST, "Can't delete the last owner");
@@ -1168,7 +1168,7 @@ async fn remove_member(
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
     if m.atype != TYPE_USER && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can remove Managers, Admins or Owners");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can remove Managers, Admins or Owners");
     }
     if is_last_owner(&state, &m).await {
         return err_json(StatusCode::BAD_REQUEST, "Can't delete the last owner");
@@ -1216,7 +1216,7 @@ async fn set_revoked(
         return Err(deny(StatusCode::BAD_REQUEST, "You cannot revoke or restore yourself"));
     }
     if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
-        return Err(deny(StatusCode::FORBIDDEN, "Only owners can revoke or restore other owners"));
+        return Err(deny(StatusCode::BAD_REQUEST, "Only owners can revoke or restore other owners"));
     }
     if revoke {
         if access::is_revoked(m.status) {

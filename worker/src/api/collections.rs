@@ -227,7 +227,7 @@ async fn post_collection(
         Err(e) => return e,
     };
     if actor.atype == access::MANAGER && actor.access_all != 1 {
-        return deny(StatusCode::FORBIDDEN, "You don't have permission to create collections");
+        return deny(StatusCode::BAD_REQUEST, "You don't have permission to create collections");
     }
     let users = body.users.unwrap_or_default();
     let groups = body.groups.unwrap_or_default();

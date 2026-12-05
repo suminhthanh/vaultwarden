@@ -304,7 +304,7 @@ async fn load_for_write(
 ) -> Result<(Cipher, Vec<String>, Flags), Denied> {
     let loaded = load_cipher(state, access, uuid).await?;
     if !loaded.2.write() {
-        return Err(deny(StatusCode::FORBIDDEN, "Cipher is not write accessible"));
+        return Err(deny(StatusCode::BAD_REQUEST, "Cipher is not write accessible"));
     }
     Ok(loaded)
 }
@@ -387,7 +387,7 @@ async fn writable_targets(
     }
     let cols = access::org_collections(state, org_id, ids).await?;
     if cols.iter().any(|c| !access.collection_writable(c)) {
-        return Err(deny(StatusCode::FORBIDDEN, "No rights to modify the collection"));
+        return Err(deny(StatusCode::BAD_REQUEST, "No rights to modify the collection"));
     }
     Ok(cols)
 }
@@ -696,7 +696,7 @@ async fn put_cipher_collections(
         Err(e) => return e,
     };
     if !flags.editable() {
-        return deny(StatusCode::FORBIDDEN, "Collection cannot be changed");
+        return deny(StatusCode::BAD_REQUEST, "Collection cannot be changed");
     }
     let Some(org_id) = cipher.organization_uuid.as_deref() else {
         return deny(StatusCode::BAD_REQUEST, "Cipher is not org-owned");
@@ -711,7 +711,7 @@ async fn put_cipher_collections(
         Err(e) => return e,
     };
     if cols.iter().any(|c| !access.collection_writable(c)) {
-        return deny(StatusCode::FORBIDDEN, "No rights to modify the collection");
+        return deny(StatusCode::BAD_REQUEST, "No rights to modify the collection");
     }
     for c in &cols {
         if posted.contains(&c.uuid) {
@@ -742,7 +742,7 @@ async fn check_share(
 ) -> Result<(Cipher, String, Vec<Collection>), Denied> {
     let (cipher, _, flags) = load_cipher(state, access, uuid).await?;
     if !flags.write() {
-        return Err(deny(StatusCode::FORBIDDEN, "Cipher is not write accessible"));
+        return Err(deny(StatusCode::BAD_REQUEST, "Cipher is not write accessible"));
     }
     let org_id = data
         .organization_id
@@ -964,7 +964,7 @@ async fn bulk_collections(
     for id in &body.collection_ids {
         match Collection::find_by_uuid(&state.db, id).await {
             Ok(Some(c)) if access.collection_writable(&c) => cols.push(c),
-            _ => return deny(StatusCode::FORBIDDEN, "No rights to modify the collection"),
+            _ => return deny(StatusCode::BAD_REQUEST, "No rights to modify the collection"),
         }
     }
     let remove = body.remove_collections.unwrap_or(false);
@@ -1013,7 +1013,7 @@ async fn list_org_ciphers(
         Err(e) => return e,
     };
     if !access.full(&org_id) {
-        return deny(StatusCode::FORBIDDEN, "Full organization access required");
+        return deny(StatusCode::BAD_REQUEST, "Full organization access required");
     }
     let mut data = Vec::new();
     for c in Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default() {
@@ -1162,7 +1162,7 @@ async fn import_ciphers(
             Err(e) => return e,
         };
         if access.membership(org_id).is_none_or(|m| m.status != CONFIRMED) || !access.full(org_id) {
-            return err_json(StatusCode::FORBIDDEN, "Insufficient permissions to import to organization");
+            return err_json(StatusCode::BAD_REQUEST, "Insufficient permissions to import to organization");
         }
     }
 

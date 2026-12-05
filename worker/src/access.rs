@@ -25,6 +25,8 @@ pub const REVOKE_OFFSET: i32 = 128;
 
 pub type Denied = (StatusCode, Json<Value>);
 
+/// Permission refusals use 400, never 401/403: official clients log the user
+/// out on either, and upstream answers these with 400 too.
 pub fn deny(code: StatusCode, msg: &str) -> Denied {
     (code, Json(json!({ "ErrorModel": { "Message": msg }, "Object": "error", "Message": msg, "message": msg })))
 }
@@ -72,7 +74,7 @@ pub async fn require(state: &AppState, user_uuid: &str, org_id: &str, role: Role
         Role::Admin => confirmed && is_admin(m.atype),
         Role::Owner => confirmed && m.atype == OWNER,
     };
-    if ok { Ok(m) } else { Err(deny(StatusCode::FORBIDDEN, "You don't have permission to do this")) }
+    if ok { Ok(m) } else { Err(deny(StatusCode::BAD_REQUEST, "You don't have permission to do this")) }
 }
 
 // ---------------------------------------------------------------------------

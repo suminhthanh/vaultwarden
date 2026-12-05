@@ -110,7 +110,7 @@ async fn load_attachment_cipher(
     let access = access::load_access(state, &headers.user.uuid).await.map_err(IntoResponse::into_response)?;
     let (cipher, _, flags) = load_cipher(state, &access, cipher_id).await.map_err(IntoResponse::into_response)?;
     if write && !flags.write() {
-        return Err(err_json(StatusCode::FORBIDDEN, "Cipher is not write accessible"));
+        return Err(err_json(StatusCode::BAD_REQUEST, "Cipher is not write accessible"));
     }
     Ok(cipher)
 }
