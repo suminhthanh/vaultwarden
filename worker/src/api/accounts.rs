@@ -172,7 +172,7 @@ async fn get_profile(
         .unwrap_or(false);
     let memberships = Membership::find_by_user(&state.db, &headers.user.uuid).await.unwrap_or_default();
     let mut orgs = Vec::with_capacity(memberships.len());
-    for m in &memberships {
+    for m in memberships.iter().filter(|m| m.status == crate::access::CONFIRMED) {
         let name = match Organization::find_by_uuid(&state.db, &m.org_uuid).await {
             Ok(Some(o)) => o.name,
             _ => "(unknown)".to_owned(),
@@ -296,6 +296,17 @@ async fn delete_account(
     let user = headers.user;
     if !user.check_valid_password(pw) {
         return err_json(StatusCode::UNAUTHORIZED, "Invalid password");
+    }
+
+    // An organisation must keep a confirmed owner.
+    let memberships = crate::db::models::Membership::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();
+    for m in memberships.iter().filter(|m| m.atype == crate::access::OWNER && m.status == crate::access::CONFIRMED) {
+        let others = crate::db::models::Membership::find_by_org(&state.db, &m.org_uuid).await.unwrap_or_default().iter().any(|x| {
+            x.uuid != m.uuid && x.atype == crate::access::OWNER && x.status == crate::access::CONFIRMED
+        });
+        if !others {
+            return err_json(StatusCode::BAD_REQUEST, "Can't delete this user: they are the last owner of an organization");
+        }
     }
 
     // Best-effort R2 cleanup before the row cascade. We collect attachment

@@ -99,7 +99,20 @@ impl Membership {
         Ok(())
     }
 
+    /// Removing a membership also removes what it was granted, so that a later
+    /// re-invite starts from nothing.
     pub async fn delete(self, db: &D1Database) -> DbResult<()> {
+        let acl = db
+            .prepare(
+                "DELETE FROM users_collections WHERE user_uuid = ?1 AND collection_uuid IN \
+                 (SELECT uuid FROM collections WHERE org_uuid = ?2)",
+            )
+            .bind(&[JsValue::from_str(&self.user_uuid), JsValue::from_str(&self.org_uuid)])?;
+        let _acl = acl.run().await?;
+        let groups = db
+            .prepare("DELETE FROM groups_users WHERE users_organizations_uuid = ?1")
+            .bind(&[JsValue::from_str(&self.uuid)])?;
+        let _groups = groups.run().await?;
         let stmt = db
             .prepare("DELETE FROM users_organizations WHERE uuid = ?1")
             .bind(&[JsValue::from_str(&self.uuid)])?;
