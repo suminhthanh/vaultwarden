@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::access::{self, Role, deny};
 use crate::auth::Headers;
 use crate::db::models::{Membership, Organization, User};
 
@@ -147,8 +148,8 @@ pub(crate) fn membership_json(m: &Membership, name: &str) -> Value {
         "maxStorageGb": i16::MAX,
         // Legacy capitalised fields kept alongside camelCase so older clients
         // still parse the response.
-        "Status": m.status,
-        "status": m.status,
+        "Status": access::public_status(m.status),
+        "status": access::public_status(m.status),
         "Type": m.atype,
         "type": m.atype,
         "Enabled": true,
@@ -172,6 +173,8 @@ struct CreateOrganization {
     key: Option<String>,
     #[serde(default)]
     keys: Option<KeyPair>,
+    #[serde(default, rename = "collectionName")]
+    collection_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,18 +208,13 @@ async fn post_organization(
     if m.save(&state.db).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save membership");
     }
+    if let Some(name) = body.collection_name.filter(|n| !n.is_empty()) {
+        let col = crate::db::models::Collection::new(org.uuid.clone(), name);
+        if col.save(&state.db).await.is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
+        }
+    }
     (StatusCode::OK, Json(organization_json(&org)))
-}
-
-async fn require_membership(
-    state: &AppState,
-    headers: &Headers,
-    org_id: &str,
-) -> Result<Membership, (StatusCode, Json<Value>)> {
-    Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Organization not found"))
 }
 
 #[worker::send]
@@ -225,7 +223,7 @@ async fn get_organization(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Owner).await {
         return e;
     }
     let org = match Organization::find_by_uuid(&state.db, &org_id).await {
@@ -242,7 +240,7 @@ async fn get_organization_keys(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Member).await {
         return e;
     }
     let org = match Organization::find_by_uuid(&state.db, &org_id).await {
@@ -255,7 +253,7 @@ async fn get_organization_keys(
         Json(json!({
             "Object": "organizationKeys",
             "PublicKey": org.public_key,
-            "PrivateKey": org.private_key,
+            "PrivateKey": Value::Null,
         })),
     )
 }
@@ -303,6 +301,15 @@ async fn post_organization_keys(
     )
 }
 
+/// Confirmed Owner or Admin (upstream `AdminHeaders`).
+async fn require_org_admin(
+    state: &AppState,
+    headers: &Headers,
+    org_id: &str,
+) -> Result<Membership, access::Denied> {
+    access::require(state, &headers.user.uuid, org_id, Role::Admin).await
+}
+
 // Membership status values (mirror upstream `MembershipStatus`).
 const STATUS_INVITED: i32 = 0;
 const STATUS_ACCEPTED: i32 = 1;
@@ -310,17 +317,16 @@ const STATUS_CONFIRMED: i32 = 2;
 
 // Membership type values (mirror upstream `MembershipType`).
 const TYPE_OWNER: i32 = 0;
-#[allow(dead_code)]
 const TYPE_ADMIN: i32 = 1;
 const TYPE_USER: i32 = 2;
-#[allow(dead_code)]
-const TYPE_MANAGER: i32 = 3;
 
 #[derive(Deserialize)]
 struct InviteBody {
     emails: Vec<String>,
     #[serde(rename = "type")]
-    atype: Option<i32>,
+    atype: Option<Value>,
+    #[serde(default)]
+    permissions: Option<Value>,
     #[serde(default, rename = "accessAll")]
     access_all: Option<bool>,
     #[serde(default)]
@@ -329,20 +335,96 @@ struct InviteBody {
     groups: Option<Vec<String>>,
 }
 
-async fn require_org_admin(
+/// A member's direct collection assignments within one organisation.
+async fn member_collections(state: &AppState, m: &Membership) -> Vec<Value> {
+    let mut out = Vec::new();
+    for c in crate::db::models::UserCollection::find_by_user(&state.db, &m.user_uuid).await.unwrap_or_default() {
+        if let Ok(Some(col)) = crate::db::models::Collection::find_by_uuid(&state.db, &c.collection_uuid).await
+            && col.org_uuid == m.org_uuid
+        {
+            out.push(json!({
+                "Id": c.collection_uuid,
+                "ReadOnly": c.read_only == 1,
+                "HidePasswords": c.hide_passwords == 1,
+                "Manage": c.manage == 1,
+            }));
+        }
+    }
+    out
+}
+
+/// Is this the only confirmed Owner left?
+async fn is_last_owner(state: &AppState, m: &Membership) -> bool {
+    if m.atype != TYPE_OWNER || m.status != STATUS_CONFIRMED {
+        return false;
+    }
+    Membership::find_by_org(&state.db, &m.org_uuid).await.map_or(true, |all| {
+        all.iter().filter(|x| x.atype == TYPE_OWNER && x.status == STATUS_CONFIRMED).count() <= 1
+    })
+}
+
+/// Account recovery: Admin+, policy enabled, never "upwards" in rank.
+async fn require_recovery_target(
     state: &AppState,
     headers: &Headers,
     org_id: &str,
-) -> Result<Membership, (StatusCode, Json<Value>)> {
-    let m = require_membership(state, headers, org_id).await?;
-    if m.status != STATUS_CONFIRMED {
-        return Err(err_json(StatusCode::FORBIDDEN, "membership not confirmed"));
+    member_id: &str,
+) -> Result<Membership, access::Denied> {
+    let actor = require_org_admin(state, headers, org_id).await?;
+    let m = match Membership::find_by_uuid(&state.db, member_id).await {
+        Ok(Some(m)) if m.org_uuid == org_id => m,
+        _ => return Err(deny(StatusCode::NOT_FOUND, "Member not found")),
+    };
+    if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
+        return Err(deny(StatusCode::BAD_REQUEST, "No permission to recover this account"));
     }
-    if m.atype > TYPE_USER {
-        // owner=0, admin=1, user=2 — anything stricter (manager/custom) we treat as not allowed for invites yet.
-        return Err(err_json(StatusCode::FORBIDDEN, "manager/custom roles can't invite yet"));
+    // Policy type 8 = ResetPassword.
+    let enabled = crate::db::models::OrgPolicy::find_by_org_and_type(&state.db, org_id, 8)
+        .await
+        .map_err(|_| access::db_error())?
+        .is_some_and(|p| p.enabled == 1);
+    if !enabled {
+        return Err(deny(StatusCode::BAD_REQUEST, "Account recovery policy is not enabled"));
+    }
+    if m.status != STATUS_CONFIRMED || m.reset_password_key.is_none() {
+        return Err(deny(StatusCode::BAD_REQUEST, "Member has not enrolled in account recovery"));
     }
     Ok(m)
+}
+
+/// Role from the wire (number or name). "Custom" (4) is stored as Manager, with
+/// access_all when all three collection permissions are ticked; Owners and
+/// Admins always have access_all. Mirrors upstream.
+fn parse_role(raw: Option<&Value>, permissions: Option<&Value>, access_all: bool) -> Option<(i32, bool)> {
+    let name = match raw {
+        None => "2".to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    let atype = match name.as_str() {
+        "0" | "Owner" => access::OWNER,
+        "1" | "Admin" => access::ADMIN,
+        "2" | "User" => access::USER,
+        "3" | "Manager" | "4" | "Custom" => access::MANAGER,
+        _ => return None,
+    };
+    let custom_all = matches!(name.as_str(), "4" | "Custom")
+        && ["createNewCollections", "editAnyCollection", "deleteAnyCollection"]
+            .iter()
+            .all(|k| permissions.is_some_and(|p| p[*k] == json!(true)));
+    Some((atype, access::is_admin(atype) || access_all || custom_all))
+}
+
+/// Collections and groups named in a request must belong to this organisation.
+async fn check_targets(
+    state: &AppState,
+    org_id: &str,
+    collections: Option<&[MemberCollectionEntry]>,
+    groups: Option<&[String]>,
+) -> Result<(), access::Denied> {
+    let ids: Vec<String> = collections.unwrap_or_default().iter().map(|c| c.id.clone()).collect();
+    access::org_collections(state, org_id, &ids).await?;
+    access::org_groups(state, org_id, groups.unwrap_or_default()).await
 }
 
 #[worker::send]
@@ -356,9 +438,16 @@ async fn invite(
         Ok(m) => m,
         Err(e) => return e,
     };
-    let new_type = body.atype.unwrap_or(TYPE_USER);
+    let Some((new_type, access_all)) =
+        parse_role(body.atype.as_ref(), body.permissions.as_ref(), body.access_all.unwrap_or(false))
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid type");
+    };
     if new_type != TYPE_USER && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners can invite Admins or Owners");
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can invite Managers, Admins or Owners");
+    }
+    if let Err(e) = check_targets(&state, &org_id, body.collections.as_deref(), body.groups.as_deref()).await {
+        return e;
     }
     // Rate-limit on the inviter so a hostile admin can't spam strangers' inboxes.
     if !crate::ratelimit::check(
@@ -394,9 +483,7 @@ async fn invite(
         }
 
         let mut m = Membership::new(invitee.uuid.clone(), org_id.clone(), String::new(), new_type, STATUS_INVITED);
-        if let Some(true) = body.access_all {
-            m.access_all = 1;
-        }
+        m.access_all = i32::from(access_all);
         if m.save(&state.db).await.is_err() {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save membership");
         }
@@ -493,7 +580,7 @@ async fn accept(
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
     if m.user_uuid != headers.user.uuid {
-        return err_json(StatusCode::FORBIDDEN, "Only the invited user may accept");
+        return err_json(StatusCode::BAD_REQUEST, "Only the invited user may accept");
     }
     if m.status != STATUS_INVITED {
         return err_json(StatusCode::BAD_REQUEST, "Invite already accepted or confirmed");
@@ -543,13 +630,20 @@ async fn confirm(
     Path((org_id, member_id)): Path<(String, String)>,
     Json(body): Json<ConfirmBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let mut m = match Membership::find_by_uuid(&state.db, &member_id).await {
         Ok(Some(m)) if m.org_uuid == org_id => m,
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
+    if m.atype != TYPE_USER && actor.atype != TYPE_OWNER {
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can confirm Managers, Admins or Owners");
+    }
+    if body.key.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "Key is not set");
+    }
     if m.status != STATUS_ACCEPTED {
         return err_json(StatusCode::BAD_REQUEST, "Membership not in accepted state");
     }
@@ -608,9 +702,9 @@ async fn list_users(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    use crate::db::models::{GroupUser, UserCollection};
+    use crate::db::models::GroupUser;
 
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Manager).await {
         return e;
     }
     let members = match Membership::find_by_org(&state.db, &org_id).await {
@@ -630,19 +724,7 @@ async fn list_users(
             _ => (String::new(), String::new(), false),
         };
 
-        let collections = UserCollection::find_by_user(&state.db, &m.user_uuid)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| {
-                json!({
-                    "Id": c.collection_uuid,
-                    "ReadOnly": c.read_only == 1,
-                    "HidePasswords": c.hide_passwords == 1,
-                    "Manage": c.manage == 1,
-                })
-            })
-            .collect::<Vec<_>>();
+        let collections = member_collections(&state, &m).await;
         let groups = GroupUser::list_by_member(&state.db, &m.uuid).await.unwrap_or_default();
 
         data.push(json!({
@@ -651,7 +733,7 @@ async fn list_users(
             "UserId": m.user_uuid,
             "Email": email,
             "Name": name,
-            "Status": m.status,
+            "Status": access::public_status(m.status),
             "Type": m.atype,
             "AccessAll": m.access_all == 1,
             "TwoFactorEnabled": two_factor_enabled,
@@ -684,7 +766,7 @@ async fn put_organization(
     Path(org_id): Path<String>,
     Json(body): Json<UpdateOrgBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Owner).await {
         return e;
     }
     let mut org = match Organization::find_by_uuid(&state.db, &org_id).await {
@@ -724,13 +806,16 @@ async fn delete_organization(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
     Path(org_id): Path<String>,
+    body: Option<Json<OrgApiKeyBody>>,
 ) -> impl IntoResponse {
-    let actor = match require_org_admin(&state, &headers, &org_id).await {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    if actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only owners may delete the organization");
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Owner).await {
+        return e;
+    }
+    let password_ok = body
+        .and_then(|b| b.0.master_password_hash)
+        .is_some_and(|pw| headers.user.check_valid_password(&pw));
+    if !password_ok {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid password");
     }
     // Snapshot member uuids before the cascade clears the membership table —
     // we need them after the row goes to push a sync notification.
@@ -804,9 +889,9 @@ async fn leave_organization(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    let m = match Membership::find_by_user_and_org(&state.db, &headers.user.uuid, &org_id).await {
-        Ok(Some(m)) => m,
-        _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
+    let m = match access::require(&state, &headers.user.uuid, &org_id, Role::Confirmed).await {
+        Ok(m) => m,
+        Err(e) => return e,
     };
     if m.atype == TYPE_OWNER {
         // Refuse to let the last owner leave (Bitwarden parity).
@@ -848,7 +933,7 @@ async fn get_organization_public_key(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Member).await {
         return e;
     }
     let org = match Organization::find_by_uuid(&state.db, &org_id).await {
@@ -867,7 +952,7 @@ async fn list_users_mini(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Manager).await {
         return e;
     }
     let members = match Membership::find_by_org(&state.db, &org_id).await {
@@ -886,7 +971,7 @@ async fn list_users_mini(
             "Email": email,
             "Name": name,
             "Type": m.atype,
-            "Status": m.status,
+            "Status": access::public_status(m.status),
         }));
     }
     (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
@@ -898,9 +983,9 @@ async fn get_member(
     headers: Headers,
     Path((org_id, member_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    use crate::db::models::{GroupUser, UserCollection};
+    use crate::db::models::GroupUser;
 
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Admin).await {
         return e;
     }
     let m = match Membership::find_by_uuid(&state.db, &member_id).await {
@@ -917,19 +1002,7 @@ async fn get_member(
         }
         _ => (String::new(), String::new(), false),
     };
-    let collections = UserCollection::find_by_user(&state.db, &m.user_uuid)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| {
-            json!({
-                "Id": c.collection_uuid,
-                "ReadOnly": c.read_only == 1,
-                "HidePasswords": c.hide_passwords == 1,
-                "Manage": c.manage == 1,
-            })
-        })
-        .collect::<Vec<_>>();
+    let collections = member_collections(&state, &m).await;
     let groups = GroupUser::list_by_member(&state.db, &m.uuid).await.unwrap_or_default();
     (
         StatusCode::OK,
@@ -939,7 +1012,7 @@ async fn get_member(
             "UserId": m.user_uuid,
             "Email": email,
             "Name": name,
-            "Status": m.status,
+            "Status": access::public_status(m.status),
             "Type": m.atype,
             "AccessAll": m.access_all == 1,
             "TwoFactorEnabled": two_factor_enabled,
@@ -953,7 +1026,9 @@ async fn get_member(
 #[derive(Deserialize)]
 struct UpdateMemberBody {
     #[serde(rename = "type")]
-    atype: i32,
+    atype: Value,
+    #[serde(default)]
+    permissions: Option<Value>,
     #[serde(default, rename = "accessAll")]
     access_all: Option<bool>,
     #[serde(default)]
@@ -990,14 +1065,26 @@ async fn update_member(
         Ok(Some(m)) if m.org_uuid == org_id => m,
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
-    // Only owners can promote/demote into Owner/Admin slots.
-    if (body.atype != TYPE_USER || m.atype != TYPE_USER) && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners may update Owner/Admin members");
+    let Some((new_type, access_all)) =
+        parse_role(Some(&body.atype), body.permissions.as_ref(), body.access_all.unwrap_or(false))
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid type");
+    };
+    let privileged = |t: i32| t != TYPE_USER;
+    if new_type != m.atype && (privileged(m.atype) || privileged(new_type)) && actor.atype != TYPE_OWNER {
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can grant and remove Manager, Admin or Owner privileges");
     }
-    m.atype = body.atype;
-    if let Some(a) = body.access_all {
-        m.access_all = if a { 1 } else { 0 };
+    if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can edit Owner users");
     }
+    if new_type != TYPE_OWNER && is_last_owner(&state, &m).await {
+        return err_json(StatusCode::BAD_REQUEST, "Can't delete the last owner");
+    }
+    if let Err(e) = check_targets(&state, &org_id, body.collections.as_deref(), body.groups.as_deref()).await {
+        return e;
+    }
+    m.atype = new_type;
+    m.access_all = i32::from(access_all);
     if m.save(&state.db).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
     }
@@ -1080,8 +1167,11 @@ async fn remove_member(
         Ok(Some(m)) if m.org_uuid == org_id => m,
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
-    if (m.atype == TYPE_OWNER || m.atype == TYPE_ADMIN) && actor.atype != TYPE_OWNER {
-        return err_json(StatusCode::FORBIDDEN, "Only Owners may remove Owner/Admin members");
+    if m.atype != TYPE_USER && actor.atype != TYPE_OWNER {
+        return err_json(StatusCode::BAD_REQUEST, "Only Owners can remove Managers, Admins or Owners");
+    }
+    if is_last_owner(&state, &m).await {
+        return err_json(StatusCode::BAD_REQUEST, "Can't delete the last owner");
     }
     let member_uuid = m.uuid.clone();
     let member_user_uuid = m.user_uuid.clone();
@@ -1109,43 +1199,69 @@ async fn remove_member(
     (StatusCode::OK, Json(json!({})))
 }
 
+/// Shared by the single and bulk revoke/restore routes.
+async fn set_revoked(
+    state: &AppState,
+    headers: &Headers,
+    actor: &Membership,
+    org_id: &str,
+    member_id: &str,
+    revoke: bool,
+) -> Result<(), access::Denied> {
+    let mut m = match Membership::find_by_uuid(&state.db, member_id).await {
+        Ok(Some(m)) if m.org_uuid == org_id => m,
+        _ => return Err(deny(StatusCode::NOT_FOUND, "Membership not found")),
+    };
+    if m.user_uuid == headers.user.uuid {
+        return Err(deny(StatusCode::BAD_REQUEST, "You cannot revoke or restore yourself"));
+    }
+    if m.atype == TYPE_OWNER && actor.atype != TYPE_OWNER {
+        return Err(deny(StatusCode::BAD_REQUEST, "Only owners can revoke or restore other owners"));
+    }
+    if revoke {
+        if access::is_revoked(m.status) {
+            return Err(deny(StatusCode::BAD_REQUEST, "User is already revoked"));
+        }
+        if is_last_owner(state, &m).await {
+            return Err(deny(StatusCode::BAD_REQUEST, "Organization must have at least one confirmed owner"));
+        }
+        m.status -= access::REVOKE_OFFSET;
+    } else {
+        if !access::is_revoked(m.status) {
+            return Err(deny(StatusCode::BAD_REQUEST, "User is already active"));
+        }
+        // Back to exactly where they were: restoring never confirms anyone.
+        // (-1 is what this port wrote before; treat it as "accepted at most".)
+        m.status = if m.status <= -2 { m.status + access::REVOKE_OFFSET } else { STATUS_INVITED };
+    }
+    if m.save(&state.db).await.is_err() {
+        return Err(deny(StatusCode::INTERNAL_SERVER_ERROR, "save failed"));
+    }
+    let event = if revoke {
+        crate::api::events::event_type::ORG_USER_REVOKED
+    } else {
+        crate::api::events::event_type::ORG_USER_RESTORED
+    };
+    crate::api::events::log_org_event(state, event, org_id, &headers.user.uuid, Some(&m.uuid), headers.device.atype).await;
+    // Force the member to re-sync so the change shows immediately.
+    crate::api::notify::notify_user(state, &m.user_uuid, crate::api::notify::kind::SYNC_VAULT, &m.user_uuid).await;
+    Ok(())
+}
+
 #[worker::send]
 async fn revoke_member(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
     Path((org_id, member_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
-    let mut m = match Membership::find_by_uuid(&state.db, &member_id).await {
-        Ok(Some(m)) if m.org_uuid == org_id => m,
-        _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
     };
-    // Status -1 == Revoked in Bitwarden's enum.
-    m.status = -1;
-    if m.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
+    match set_revoked(&state, &headers, &actor, &org_id, &member_id, true).await {
+        Ok(()) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::ORG_USER_REVOKED,
-        &org_id,
-        &headers.user.uuid,
-        Some(&m.uuid),
-        headers.device.atype,
-    )
-    .await;
-    // Force the revoked user to re-sync so the org disappears from their UI
-    // immediately rather than at next login.
-    crate::api::notify::notify_user(
-        &state,
-        &m.user_uuid,
-        crate::api::notify::kind::SYNC_VAULT,
-        &m.user_uuid,
-    )
-    .await;
-    (StatusCode::OK, Json(json!({})))
 }
 
 #[worker::send]
@@ -1154,34 +1270,14 @@ async fn restore_member(
     headers: Headers,
     Path((org_id, member_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
-    let mut m = match Membership::find_by_uuid(&state.db, &member_id).await {
-        Ok(Some(m)) if m.org_uuid == org_id => m,
-        _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
     };
-    m.status = if m.akey.is_empty() { STATUS_INVITED } else { STATUS_CONFIRMED };
-    if m.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
+    match set_revoked(&state, &headers, &actor, &org_id, &member_id, false).await {
+        Ok(()) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::ORG_USER_RESTORED,
-        &org_id,
-        &headers.user.uuid,
-        Some(&m.uuid),
-        headers.device.atype,
-    )
-    .await;
-    crate::api::notify::notify_user(
-        &state,
-        &m.user_uuid,
-        crate::api::notify::kind::SYNC_VAULT,
-        &m.user_uuid,
-    )
-    .await;
-    (StatusCode::OK, Json(json!({})))
 }
 
 #[worker::send]
@@ -1282,13 +1378,18 @@ async fn bulk_confirm(
     Path(org_id): Path<String>,
     Json(body): Json<BulkConfirmBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let mut data = Vec::new();
     for entry in body.keys {
         let mut m = match Membership::find_by_uuid(&state.db, &entry.id).await {
-            Ok(Some(m)) if m.org_uuid == org_id && m.status == STATUS_ACCEPTED => m,
+            Ok(Some(m))
+                if m.org_uuid == org_id
+                    && m.status == STATUS_ACCEPTED
+                    && (m.atype == TYPE_USER || actor.atype == TYPE_OWNER)
+                    && entry.key.as_deref().is_some_and(|k| !k.is_empty()) => m,
             _ => {
                 data.push(json!({"Object": "OrganizationUserBulkResponseModel", "Id": entry.id, "Error": "Not acceptable"}));
                 continue;
@@ -1338,34 +1439,17 @@ async fn bulk_restore_member(
     Path(org_id): Path<String>,
     Json(body): Json<BulkIdsBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let mut data = Vec::new();
     for id in body.ids {
-        let mut m = match Membership::find_by_uuid(&state.db, &id).await {
-            Ok(Some(m)) if m.org_uuid == org_id => m,
-            _ => continue,
+        let error = match set_revoked(&state, &headers, &actor, &org_id, &id, false).await {
+            Ok(()) => String::new(),
+            Err((_, Json(v))) => v["Message"].as_str().unwrap_or("failed").to_owned(),
         };
-        m.status = STATUS_CONFIRMED;
-        let _save = m.save(&state.db).await;
-        crate::api::events::log_org_event(
-            &state,
-            crate::api::events::event_type::ORG_USER_RESTORED,
-            &org_id,
-            &headers.user.uuid,
-            Some(&m.uuid),
-            headers.device.atype,
-        )
-        .await;
-        crate::api::notify::notify_user(
-            &state,
-            &m.user_uuid,
-            crate::api::notify::kind::SYNC_VAULT,
-            &m.user_uuid,
-        )
-        .await;
-        data.push(json!({"Object": "OrganizationUserBulkResponseModel", "Id": id, "Error": ""}));
+        data.push(json!({"Object": "OrganizationUserBulkResponseModel", "Id": id, "Error": error}));
     }
     (StatusCode::OK, Json(json!({"Object": "list", "Data": data, "ContinuationToken": Value::Null})))
 }
@@ -1377,34 +1461,17 @@ async fn bulk_revoke_member(
     Path(org_id): Path<String>,
     Json(body): Json<BulkIdsBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
+    let actor = match require_org_admin(&state, &headers, &org_id).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let mut data = Vec::new();
     for id in body.ids {
-        let mut m = match Membership::find_by_uuid(&state.db, &id).await {
-            Ok(Some(m)) if m.org_uuid == org_id => m,
-            _ => continue,
+        let error = match set_revoked(&state, &headers, &actor, &org_id, &id, true).await {
+            Ok(()) => String::new(),
+            Err((_, Json(v))) => v["Message"].as_str().unwrap_or("failed").to_owned(),
         };
-        m.status = -1; // Revoked
-        let _save = m.save(&state.db).await;
-        crate::api::events::log_org_event(
-            &state,
-            crate::api::events::event_type::ORG_USER_REVOKED,
-            &org_id,
-            &headers.user.uuid,
-            Some(&m.uuid),
-            headers.device.atype,
-        )
-        .await;
-        crate::api::notify::notify_user(
-            &state,
-            &m.user_uuid,
-            crate::api::notify::kind::SYNC_VAULT,
-            &m.user_uuid,
-        )
-        .await;
-        data.push(json!({"Object": "OrganizationUserBulkResponseModel", "Id": id, "Error": ""}));
+        data.push(json!({"Object": "OrganizationUserBulkResponseModel", "Id": id, "Error": error}));
     }
     (StatusCode::OK, Json(json!({"Object": "list", "Data": data, "ContinuationToken": Value::Null})))
 }
@@ -1459,16 +1526,10 @@ async fn reset_password(
     Path((org_id, member_id)): Path<(String, String)>,
     Json(body): Json<ResetPasswordBody>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
-    let m = match Membership::find_by_uuid(&state.db, &member_id).await {
-        Ok(Some(m)) if m.org_uuid == org_id => m,
-        _ => return err_json(StatusCode::NOT_FOUND, "Member not found"),
+    let m = match require_recovery_target(&state, &headers, &org_id, &member_id).await {
+        Ok(m) => m,
+        Err(e) => return e,
     };
-    if m.reset_password_key.is_none() {
-        return err_json(StatusCode::BAD_REQUEST, "Member has not enrolled in account recovery");
-    }
     let mut user = match User::find_by_uuid(&state.db, &m.user_uuid).await {
         Ok(Some(u)) => u,
         _ => return err_json(StatusCode::NOT_FOUND, "User not found"),
@@ -1497,12 +1558,9 @@ async fn reset_password_details(
     headers: Headers,
     Path((org_id, member_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
-        return e;
-    }
-    let m = match Membership::find_by_uuid(&state.db, &member_id).await {
-        Ok(Some(m)) if m.org_uuid == org_id => m,
-        _ => return err_json(StatusCode::NOT_FOUND, "Member not found"),
+    let m = match require_recovery_target(&state, &headers, &org_id, &member_id).await {
+        Ok(m) => m,
+        Err(e) => return e,
     };
     let user = match User::find_by_uuid(&state.db, &m.user_uuid).await {
         Ok(Some(u)) => u,
@@ -1538,7 +1596,7 @@ async fn reset_password_enrollment(
     Json(body): Json<EnrollmentBody>,
 ) -> impl IntoResponse {
     let mut m = match Membership::find_by_uuid(&state.db, &member_id).await {
-        Ok(Some(m)) if m.org_uuid == org_id && m.user_uuid == headers.user.uuid => m,
+        Ok(Some(m)) if m.org_uuid == org_id && m.user_uuid == headers.user.uuid && m.status == STATUS_CONFIRMED => m,
         _ => return err_json(StatusCode::NOT_FOUND, "Membership not found"),
     };
     if let Some(pw) = body.master_password_hash.as_deref()
@@ -1591,14 +1649,11 @@ async fn get_org_api_key(
     use base64::Engine as _;
     use crate::db::models::OrganizationApiKey;
 
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Owner).await {
         return e;
     }
-    if let Some(pw) = body.master_password_hash.as_deref()
-        && !pw.is_empty()
-        && !headers.user.check_valid_password(pw)
-    {
-        return err_json(StatusCode::UNAUTHORIZED, "Invalid password");
+    if !body.master_password_hash.as_deref().is_some_and(|pw| headers.user.check_valid_password(pw)) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid password");
     }
     // Find or mint a default-type api key (atype = 0) for this org, persisted
     // in `organization_api_key` so the directory connector can authenticate
@@ -1635,14 +1690,11 @@ async fn rotate_org_api_key(
 ) -> impl IntoResponse {
     use base64::Engine as _;
     use crate::db::models::OrganizationApiKey;
-    if let Err(e) = require_org_admin(&state, &headers, &org_id).await {
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Owner).await {
         return e;
     }
-    if let Some(pw) = body.master_password_hash.as_deref()
-        && !pw.is_empty()
-        && !headers.user.check_valid_password(pw)
-    {
-        return err_json(StatusCode::UNAUTHORIZED, "Invalid password");
+    if !body.master_password_hash.as_deref().is_some_and(|pw| headers.user.check_valid_password(pw)) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid password");
     }
     // Drop existing default key + mint fresh.
     let existing = OrganizationApiKey::find_by_org(&state.db, &org_id).await.unwrap_or_default();
@@ -1730,13 +1782,15 @@ async fn org_export(
         return e;
     }
     // Export shape: { Ciphers, Collections, Folders } where folders is empty
-    // for orgs. Defer to the existing helpers.
-    let ciphers = crate::db::models::Cipher::find_visible_to_user(&state.db, &headers.user.uuid)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.organization_uuid.as_deref() == Some(org_id.as_str()))
-        .collect::<Vec<_>>();
+    // for orgs.
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let mut ciphers = Vec::new();
+    for c in crate::db::models::Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default() {
+        ciphers.push(crate::api::ciphers::cipher_response(&state, &access, &c).await);
+    }
     let collections = crate::db::models::Collection::find_by_org(&state.db, &org_id).await.unwrap_or_default();
     crate::api::events::log_org_event(
         &state,
@@ -1751,7 +1805,7 @@ async fn org_export(
         StatusCode::OK,
         Json(json!({
             "Object": "organizationExport",
-            "Ciphers": ciphers.into_iter().map(|c| crate::api::ciphers::cipher_to_json_full(&c, false, &[], None)).collect::<Vec<_>>(),
+            "Ciphers": ciphers,
             "Collections": collections.iter().map(crate::api::collections::collection_to_json).collect::<Vec<_>>(),
             "Folders": [],
         })),

@@ -9,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::access::{self, Role, UserAccess, deny};
 use crate::auth::Headers;
-use crate::db::models::{Collection, Membership, UserCollection};
+use crate::db::models::{Collection, CollectionGroup, Membership, UserCollection};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -21,7 +22,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/organizations/{org_id}/collections/details",
-            get(list_org_collections),
+            get(list_org_collection_details),
         )
         .route(
             "/api/organizations/{org_id}/collections/{col_id}",
@@ -39,10 +40,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/organizations/{org_id}/collections/bulk-access", post(bulk_collection_access))
 }
 
-fn err_json(code: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
-    (code, Json(json!({ "ErrorModel": { "Message": msg }, "Object": "error", "Message": msg })))
-}
-
 pub(crate) fn collection_to_json(c: &Collection) -> Value {
     json!({
         "Object": "collectionDetails",
@@ -56,37 +53,47 @@ pub(crate) fn collection_to_json(c: &Collection) -> Value {
     })
 }
 
-/// Like `collection_to_json` but flags ReadOnly/HidePasswords/Manage based on
-/// the caller's role + per-user-collection ACLs. Owners and Admins always
-/// manage; otherwise consult the users_collections row.
-pub(crate) fn collection_to_json_for(
-    c: &Collection,
-    membership_atype: i32,
-    acl: Option<&UserCollection>,
-) -> Value {
-    // 0=Owner, 1=Admin, 3=Manager — match the constants used in
-    // `organizations.rs::can_manage`. Anyone Manager+ effectively manages
-    // every collection in the org, so they get full permissions.
-    let manages_org = matches!(membership_atype, 0 | 1 | 3);
-    let (read_only, hide_passwords, manage) = if manages_org {
-        (false, false, true)
-    } else if let Some(a) = acl {
-        (a.read_only == 1, a.hide_passwords == 1, a.manage == 1)
-    } else {
-        // Not explicitly assigned: visible (so the client doesn't break) but
-        // read-only.
-        (true, false, false)
-    };
-    json!({
-        "Object": "collectionDetails",
-        "Id": c.uuid,
-        "OrganizationId": c.org_uuid,
-        "Name": c.name,
-        "ExternalId": c.external_id,
-        "ReadOnly": read_only,
-        "HidePasswords": hide_passwords,
-        "Manage": manage,
-    })
+/// A collection as one user sees it.
+pub(crate) fn collection_to_json_for(c: &Collection, access: &UserAccess) -> Value {
+    let flags = access.collection_flags(c);
+    let mut v = collection_to_json(c);
+    v["ReadOnly"] = json!(flags.is_none_or(|f| f.read_only));
+    v["HidePasswords"] = json!(flags.is_some_and(|f| f.hide_passwords));
+    v["Manage"] = json!(access.collection_manageable(c));
+    v
+}
+
+/// Admin console shape: adds who is assigned. Only built for callers who may manage.
+async fn collection_details(state: &AppState, c: &Collection, access: &UserAccess) -> Value {
+    let mut v = collection_to_json_for(c, access);
+    let mut users = Vec::new();
+    for a in UserCollection::find_by_collection(&state.db, &c.uuid).await.unwrap_or_default() {
+        if let Ok(Some(m)) = Membership::find_by_user_and_org(&state.db, &a.user_uuid, &c.org_uuid).await {
+            users.push(json!({
+                "id": m.uuid, "readOnly": a.read_only == 1,
+                "hidePasswords": a.hide_passwords == 1, "manage": a.manage == 1,
+            }));
+        }
+    }
+    let groups: Vec<Value> = CollectionGroup::find_by_collection(&state.db, &c.uuid)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| json!({
+            "id": g.groups_uuid, "readOnly": g.read_only == 1,
+            "hidePasswords": g.hide_passwords == 1, "manage": g.manage == 1,
+        }))
+        .collect();
+    v["Object"] = json!("collectionAccessDetails");
+    v["Assigned"] = json!(access.collection_in_sync(c));
+    v["Unmanaged"] = json!(users.iter().all(|u| u["manage"] != json!(true)) && groups.iter().all(|g| g["manage"] != json!(true)));
+    v["Users"] = Value::Array(users);
+    v["Groups"] = Value::Array(groups);
+    v
+}
+
+fn list(data: Vec<Value>) -> (StatusCode, Json<Value>) {
+    (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
 }
 
 #[derive(Deserialize)]
@@ -103,37 +110,51 @@ struct CollectionData {
     groups: Option<Vec<CollectionGroupEntry>>,
 }
 
-async fn require_membership(
-    state: &AppState,
-    headers: &Headers,
-    org_id: &str,
-) -> Result<Membership, (StatusCode, Json<Value>)> {
-    Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Organization not found"))
-}
-
 #[worker::send]
 async fn list_all_collections(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
 ) -> impl IntoResponse {
-    let memberships = match Membership::find_by_user(&state.db, &headers.user.uuid).await {
-        Ok(m) => m,
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
     };
-    let acls = UserCollection::find_by_user(&state.db, &headers.user.uuid).await.unwrap_or_default();
     let mut data = Vec::new();
-    for m in memberships {
-        if let Ok(cs) = Collection::find_by_org(&state.db, &m.org_uuid).await {
-            for c in cs.iter() {
-                let acl = acls.iter().find(|a| a.collection_uuid == c.uuid);
-                data.push(collection_to_json_for(c, m.atype, acl));
+    for org_id in access.org_ids() {
+        for c in Collection::find_by_org(&state.db, org_id).await.unwrap_or_default() {
+            if access.collection_in_sync(&c) {
+                data.push(collection_to_json_for(&c, &access));
             }
         }
     }
-    (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
+    list(data)
+}
+
+/// Collections of one organisation for the admin console (Manager and above).
+/// Without full access a manager only sees the ones assigned to them.
+async fn org_collection_list(
+    state: &AppState,
+    headers: &Headers,
+    org_id: &str,
+    details: bool,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = access::require(state, &headers.user.uuid, org_id, Role::Manager).await {
+        return e;
+    }
+    let access = match access::load_access(state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Ok(cs) = Collection::find_by_org(&state.db, org_id).await else { return access::db_error() };
+    let mut data = Vec::new();
+    for c in cs.iter().filter(|c| access.full(org_id) || access.collection_flags(c).is_some()) {
+        data.push(if details {
+            collection_details(state, c, &access).await
+        } else {
+            collection_to_json_for(c, &access)
+        });
+    }
+    list(data)
 }
 
 #[worker::send]
@@ -142,20 +163,56 @@ async fn list_org_collections(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    let m = match require_membership(&state, &headers, &org_id).await {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let cs = match Collection::find_by_org(&state.db, &org_id).await {
-        Ok(c) => c,
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
-    };
-    let acls = UserCollection::find_by_user(&state.db, &headers.user.uuid).await.unwrap_or_default();
-    let data: Vec<Value> = cs
-        .iter()
-        .map(|c| collection_to_json_for(c, m.atype, acls.iter().find(|a| a.collection_uuid == c.uuid)))
-        .collect();
-    (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
+    org_collection_list(&state, &headers, &org_id, false).await
+}
+
+#[worker::send]
+async fn list_org_collection_details(
+    AxumState(state): AxumState<AppState>,
+    headers: Headers,
+    Path(org_id): Path<String>,
+) -> impl IntoResponse {
+    org_collection_list(&state, &headers, &org_id, true).await
+}
+
+/// Validate a requested user/group assignment against the organisation before
+/// anything is written. Returns `(entry, membership)` pairs.
+async fn check_assignment<'a>(
+    state: &AppState,
+    org_id: &str,
+    users: &'a [CollectionUserEntry],
+    groups: &[CollectionGroupEntry],
+) -> Result<Vec<(&'a CollectionUserEntry, Membership)>, access::Denied> {
+    let ids: Vec<String> = users.iter().map(|u| u.id.clone()).collect();
+    let members = access::org_members(state, org_id, &ids).await?;
+    let group_ids: Vec<String> = groups.iter().map(|g| g.id.clone()).collect();
+    access::org_groups(state, org_id, &group_ids).await?;
+    Ok(users.iter().zip(members).collect())
+}
+
+async fn write_users(state: &AppState, col_id: &str, users: Vec<(&CollectionUserEntry, Membership)>) {
+    let _drop = UserCollection::delete_all_by_collection(&state.db, col_id).await;
+    for (entry, m) in users {
+        // Members with access_all need no per-collection row.
+        if m.access_all == 1 {
+            continue;
+        }
+        let acl = UserCollection::new(m.user_uuid, col_id.to_owned(), entry.read_only, entry.hide_passwords, entry.manage);
+        let _save = acl.upsert(&state.db).await;
+    }
+}
+
+async fn write_groups(state: &AppState, col_id: &str, groups: &[CollectionGroupEntry]) {
+    let _drop = CollectionGroup::delete_all_by_collection(&state.db, col_id).await;
+    for g in groups {
+        let cg = CollectionGroup::new(col_id.to_owned(), g.id.clone(), g.read_only, g.hide_passwords, g.manage);
+        let _set = cg.set(&state.db).await;
+    }
+}
+
+async fn changed(state: &AppState, headers: &Headers, org_id: &str, event: i32) {
+    crate::api::events::log_org_event(state, event, org_id, &headers.user.uuid, None, headers.device.atype).await;
+    crate::api::notify::notify_org(state, org_id, crate::api::notify::kind::SYNC_VAULT, org_id).await;
 }
 
 #[worker::send]
@@ -165,81 +222,51 @@ async fn post_collection(
     Path(org_id): Path<String>,
     Json(body): Json<CollectionData>,
 ) -> impl IntoResponse {
-    use crate::db::models::CollectionGroup;
-
-    if let Err(e) = require_membership(&state, &headers, &org_id).await {
-        return e;
+    let actor = match access::require(&state, &headers.user.uuid, &org_id, Role::Manager).await {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    if actor.atype == access::MANAGER && actor.access_all != 1 {
+        return deny(StatusCode::BAD_REQUEST, "You don't have permission to create collections");
     }
+    let users = body.users.unwrap_or_default();
+    let groups = body.groups.unwrap_or_default();
+    let members = match check_assignment(&state, &org_id, &users, &groups).await {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
     let mut col = Collection::new(org_id.clone(), body.name);
     col.external_id = body.external_id;
     if col.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
     }
-    // FullCollectionData shape: persist user + group ACLs in the same call
-    // so the org admin can hand-pick the visibility set at creation time
-    // without a follow-up PUT.
-    if let Some(users) = body.users {
-        for entry in users {
-            let user_uuid = match Membership::find_by_uuid(&state.db, &entry.id).await {
-                Ok(Some(m)) if m.org_uuid == org_id && m.access_all == 0 => m.user_uuid,
-                _ => continue,
-            };
-            let acl = UserCollection::new(
-                user_uuid,
-                col.uuid.clone(),
-                entry.read_only,
-                entry.hide_passwords,
-                entry.manage,
-            );
-            let _save = acl.upsert(&state.db).await;
-        }
+    write_users(&state, &col.uuid, members).await;
+    write_groups(&state, &col.uuid, &groups).await;
+    changed(&state, &headers, &org_id, crate::api::events::event_type::COLLECTION_CREATED).await;
+    match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => (StatusCode::OK, Json(collection_details(&state, &col, &a).await)),
+        Err(e) => e,
     }
-    if let Some(groups) = body.groups {
-        for entry in groups {
-            let cg = CollectionGroup::new(
-                col.uuid.clone(),
-                entry.id.clone(),
-                entry.read_only,
-                entry.hide_passwords,
-                entry.manage,
-            );
-            let _set = cg.set(&state.db).await;
-        }
-    }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::COLLECTION_CREATED,
-        &org_id,
-        &headers.user.uuid,
-        None,
-        headers.device.atype,
-    )
-    .await;
-    crate::api::notify::notify_org(
-        &state,
-        &org_id,
-        crate::api::notify::kind::SYNC_VAULT,
-        &org_id,
-    )
-    .await;
-    (StatusCode::OK, Json(collection_to_json(&col)))
 }
 
-async fn load_org_collection(
+/// The collection, provided the caller is Manager+ and manages this one.
+async fn load_managed_collection(
     state: &AppState,
     headers: &Headers,
     org_id: &str,
     col_id: &str,
-) -> Result<Collection, (StatusCode, Json<Value>)> {
-    require_membership(state, headers, org_id).await?;
+) -> Result<(Collection, UserAccess), access::Denied> {
+    access::require(state, &headers.user.uuid, org_id, Role::Manager).await?;
+    let access = access::load_access(state, &headers.user.uuid).await?;
     let c = Collection::find_by_uuid(&state.db, col_id)
         .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Collection not found"))?;
-    if c.org_uuid != org_id {
-        return Err(err_json(StatusCode::NOT_FOUND, "Collection not found"));
+        .map_err(|_| access::db_error())?
+        .filter(|c| c.org_uuid == org_id)
+        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "Collection not found"))?;
+    if !access.collection_manageable(&c) {
+        return Err(deny(StatusCode::NOT_FOUND, "Collection not found"));
     }
-    Ok(c)
+    Ok((c, access))
 }
 
 #[worker::send]
@@ -248,11 +275,10 @@ async fn get_collection(
     headers: Headers,
     Path((org_id, col_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let c = match load_org_collection(&state, &headers, &org_id, &col_id).await {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    (StatusCode::OK, Json(collection_to_json(&c)))
+    match load_managed_collection(&state, &headers, &org_id, &col_id).await {
+        Ok((c, a)) => (StatusCode::OK, Json(collection_details(&state, &c, &a).await)),
+        Err(e) => e,
+    }
 }
 
 #[worker::send]
@@ -262,66 +288,39 @@ async fn put_collection(
     Path((org_id, col_id)): Path<(String, String)>,
     Json(body): Json<CollectionData>,
 ) -> impl IntoResponse {
-    use crate::db::models::CollectionGroup;
-
-    let mut c = match load_org_collection(&state, &headers, &org_id, &col_id).await {
-        Ok(c) => c,
+    let mut c = match load_managed_collection(&state, &headers, &org_id, &col_id).await {
+        Ok((c, _)) => c,
+        Err(e) => return e,
+    };
+    let users = body.users;
+    let groups = body.groups;
+    let members = match check_assignment(
+        &state,
+        &org_id,
+        users.as_deref().unwrap_or_default(),
+        groups.as_deref().unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(e) => return e,
     };
     c.name = body.name;
     c.external_id = body.external_id;
     if c.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
     }
-    // Optional FullCollectionData shape: re-key user + group ACLs in the same
-    // PUT. Mirrors upstream's put_organization_collection_update.
-    if let Some(users) = body.users {
-        let _drop = UserCollection::delete_all_by_collection(&state.db, &col_id).await;
-        for entry in users {
-            let user_uuid = match Membership::find_by_uuid(&state.db, &entry.id).await {
-                Ok(Some(m)) if m.org_uuid == org_id && m.access_all == 0 => m.user_uuid,
-                _ => continue,
-            };
-            let acl = UserCollection::new(
-                user_uuid,
-                col_id.clone(),
-                entry.read_only,
-                entry.hide_passwords,
-                entry.manage,
-            );
-            let _save = acl.upsert(&state.db).await;
-        }
+    if users.is_some() {
+        write_users(&state, &col_id, members).await;
     }
-    if let Some(groups) = body.groups {
-        let _drop = CollectionGroup::delete_all_by_collection(&state.db, &col_id).await;
-        for entry in groups {
-            let cg = CollectionGroup::new(
-                col_id.clone(),
-                entry.id.clone(),
-                entry.read_only,
-                entry.hide_passwords,
-                entry.manage,
-            );
-            let _set = cg.set(&state.db).await;
-        }
+    if let Some(groups) = groups.as_deref() {
+        write_groups(&state, &col_id, groups).await;
     }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::COLLECTION_UPDATED,
-        &org_id,
-        &headers.user.uuid,
-        None,
-        headers.device.atype,
-    )
-    .await;
-    crate::api::notify::notify_org(
-        &state,
-        &org_id,
-        crate::api::notify::kind::SYNC_VAULT,
-        &org_id,
-    )
-    .await;
-    (StatusCode::OK, Json(collection_to_json(&c)))
+    changed(&state, &headers, &org_id, crate::api::events::event_type::COLLECTION_UPDATED).await;
+    match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => (StatusCode::OK, Json(collection_details(&state, &c, &a).await)),
+        Err(e) => e,
+    }
 }
 
 #[worker::send]
@@ -330,14 +329,11 @@ async fn delete_collection(
     headers: Headers,
     Path((org_id, col_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let c = match load_org_collection(&state, &headers, &org_id, &col_id).await {
-        Ok(c) => c,
+    let c = match load_managed_collection(&state, &headers, &org_id, &col_id).await {
+        Ok((c, _)) => c,
         Err(e) => return e,
     };
-    // Drop ACL + cipher links + group assignments before the collection row
-    // disappears. Each of these tables references collection_uuid by FK in
-    // upstream's MySQL/Postgres schema; D1 doesn't enforce them so we clean
-    // up by hand.
+    // D1 doesn't enforce the foreign keys, so clean up by hand.
     let bind = worker::wasm_bindgen::JsValue::from_str(&col_id);
     for sql in [
         "DELETE FROM ciphers_collections WHERE collection_uuid = ?1",
@@ -349,24 +345,9 @@ async fn delete_collection(
         }
     }
     if c.delete(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete collection");
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete collection");
     }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::COLLECTION_DELETED,
-        &org_id,
-        &headers.user.uuid,
-        None,
-        headers.device.atype,
-    )
-    .await;
-    crate::api::notify::notify_org(
-        &state,
-        &org_id,
-        crate::api::notify::kind::SYNC_VAULT,
-        &org_id,
-    )
-    .await;
+    changed(&state, &headers, &org_id, crate::api::events::event_type::COLLECTION_DELETED).await;
     (StatusCode::OK, Json(json!({})))
 }
 
@@ -376,39 +357,14 @@ async fn list_collection_users(
     headers: Headers,
     Path((org_id, col_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    use crate::db::models::{CollectionGroup, Membership};
-
-    if let Err(e) = load_org_collection(&state, &headers, &org_id, &col_id).await {
-        return e;
-    }
-    let acls = UserCollection::find_by_collection(&state.db, &col_id).await.unwrap_or_default();
-    let mut data: Vec<Value> = Vec::with_capacity(acls.len());
-    // Resolve user_uuid → membership uuid so the client gets the same id it
-    // posted in set_collection_users.
-    for a in &acls {
-        let membership_id = match Membership::find_by_user_and_org(&state.db, &a.user_uuid, &org_id).await {
-            Ok(Some(m)) => m.uuid,
-            _ => a.user_uuid.clone(),
-        };
-        data.push(json!({
-            "Object": "selectionReadOnly",
-            "Id": membership_id,
-            "ReadOnly": a.read_only == 1,
-            "HidePasswords": a.hide_passwords == 1,
-            "Manage": a.manage == 1,
-        }));
-    }
-    let groups = CollectionGroup::find_by_collection(&state.db, &col_id).await.unwrap_or_default();
-    for g in groups {
-        data.push(json!({
-            "Object": "selectionReadOnly",
-            "Id": g.groups_uuid,
-            "ReadOnly": g.read_only == 1,
-            "HidePasswords": g.hide_passwords == 1,
-            "Manage": g.manage == 1,
-        }));
-    }
-    (StatusCode::OK, Json(json!(data)))
+    let (c, a) = match load_managed_collection(&state, &headers, &org_id, &col_id).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let details = collection_details(&state, &c, &a).await;
+    let mut data: Vec<Value> = details["Users"].as_array().cloned().unwrap_or_default();
+    data.extend(details["Groups"].as_array().cloned().unwrap_or_default());
+    (StatusCode::OK, Json(Value::Array(data)))
 }
 
 #[derive(Deserialize)]
@@ -449,74 +405,17 @@ async fn set_collection_users(
     Path((org_id, col_id)): Path<(String, String)>,
     Json(body): Json<CollectionUsersBody>,
 ) -> impl IntoResponse {
-    use crate::db::models::CollectionGroup;
-
-    if let Err(e) = load_org_collection(&state, &headers, &org_id, &col_id).await {
+    if let Err(e) = load_managed_collection(&state, &headers, &org_id, &col_id).await {
         return e;
     }
-    // Reset existing user + group ACLs, then replace with the supplied set.
-    // body.users[*].id is a membership UUID — translate to user UUID via Membership.
-    let existing = UserCollection::find_by_collection(&state.db, &col_id).await.unwrap_or_default();
-    for entry in existing {
-        let _del = entry.delete(&state.db).await;
-    }
-    for entry in body.users {
-        let user_uuid = match Membership::find_by_uuid(&state.db, &entry.id).await {
-            Ok(Some(m)) if m.org_uuid == org_id => m.user_uuid,
-            _ => continue,
-        };
-        let acl = UserCollection::new(
-            user_uuid,
-            col_id.clone(),
-            entry.read_only,
-            entry.hide_passwords,
-            entry.manage,
-        );
-        let _save = acl.upsert(&state.db).await;
-    }
-    let _drop = CollectionGroup::delete_all_by_collection(&state.db, &col_id).await;
-    for entry in body.groups {
-        let cg = CollectionGroup::new(
-            col_id.clone(),
-            entry.id.clone(),
-            entry.read_only,
-            entry.hide_passwords,
-            entry.manage,
-        );
-        let _set = cg.set(&state.db).await;
-    }
-    crate::api::events::log_org_event(
-        &state,
-        crate::api::events::event_type::COLLECTION_UPDATED,
-        &org_id,
-        &headers.user.uuid,
-        None,
-        headers.device.atype,
-    )
-    .await;
+    let members = match check_assignment(&state, &org_id, &body.users, &body.groups).await {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    write_users(&state, &col_id, members).await;
+    write_groups(&state, &col_id, &body.groups).await;
+    changed(&state, &headers, &org_id, crate::api::events::event_type::COLLECTION_UPDATED).await;
     (StatusCode::OK, Json(json!([])))
-}
-
-#[derive(Deserialize)]
-struct BulkAccessGroup {
-    id: String,
-    #[serde(default, alias = "readOnly")]
-    read_only: bool,
-    #[serde(default, alias = "hidePasswords")]
-    hide_passwords: bool,
-    #[serde(default)]
-    manage: bool,
-}
-
-#[derive(Deserialize)]
-struct BulkAccessUser {
-    id: String,
-    #[serde(default, alias = "readOnly")]
-    read_only: bool,
-    #[serde(default, alias = "hidePasswords")]
-    hide_passwords: bool,
-    #[serde(default)]
-    manage: bool,
 }
 
 #[derive(Deserialize)]
@@ -524,14 +423,13 @@ struct BulkAccessUser {
 struct BulkCollectionAccessBody {
     collection_ids: Vec<String>,
     #[serde(default)]
-    groups: Vec<BulkAccessGroup>,
+    groups: Vec<CollectionGroupEntry>,
     #[serde(default)]
-    users: Vec<BulkAccessUser>,
+    users: Vec<CollectionUserEntry>,
 }
 
 /// Replace the user/group ACLs on each named collection with a fresh set.
-/// Mirrors upstream `post_bulk_access_collections`. Manager-only — checked
-/// via `require_manage_org`.
+/// Mirrors upstream `post_bulk_access_collections`.
 #[worker::send]
 async fn bulk_collection_access(
     AxumState(state): AxumState<AppState>,
@@ -539,66 +437,22 @@ async fn bulk_collection_access(
     Path(org_id): Path<String>,
     Json(body): Json<BulkCollectionAccessBody>,
 ) -> impl IntoResponse {
-    use crate::db::models::{CollectionGroup, Membership};
-
-    let m = match require_membership(&state, &headers, &org_id).await {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    // Owners=0, Admins=1, Managers=3 may modify ACLs.
-    if !matches!(m.atype, 0 | 1 | 3) {
-        return err_json(StatusCode::FORBIDDEN, "Manager access required");
-    }
+    // Check every collection before changing any.
+    let mut collections = Vec::new();
     for col_id in &body.collection_ids {
-        let collection = match Collection::find_by_uuid(&state.db, col_id).await {
-            Ok(Some(c)) if c.org_uuid == org_id => c,
-            _ => return err_json(StatusCode::NOT_FOUND, "Collection not found"),
+        match load_managed_collection(&state, &headers, &org_id, col_id).await {
+            Ok((c, _)) => collections.push(c),
+            Err(e) => return e,
+        }
+    }
+    for c in &collections {
+        let members = match check_assignment(&state, &org_id, &body.users, &body.groups).await {
+            Ok(m) => m,
+            Err(e) => return e,
         };
-        // Touch the row so updated_at advances + clients re-sync.
-        if collection.save(&state.db).await.is_err() {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "save failed");
-        }
-        // Replace group ACLs.
-        let _drop = CollectionGroup::delete_all_by_collection(&state.db, col_id).await;
-        for g in &body.groups {
-            let cg = CollectionGroup::new(
-                col_id.clone(),
-                g.id.clone(),
-                g.read_only,
-                g.hide_passwords,
-                g.manage,
-            );
-            let _set = cg.set(&state.db).await;
-        }
-        // Replace user ACLs.
-        let _drop = UserCollection::delete_all_by_collection(&state.db, col_id).await;
-        for u in &body.users {
-            // u.id is a Membership uuid; resolve to user uuid first.
-            let member = match Membership::find_by_uuid(&state.db, &u.id).await {
-                Ok(Some(mem)) if mem.org_uuid == org_id => mem,
-                _ => continue,
-            };
-            if member.access_all == 1 {
-                continue;
-            }
-            let uc = UserCollection::new(
-                member.user_uuid,
-                col_id.clone(),
-                u.read_only,
-                u.hide_passwords,
-                u.manage,
-            );
-            let _up = uc.upsert(&state.db).await;
-        }
-        crate::api::events::log_org_event(
-            &state,
-            crate::api::events::event_type::COLLECTION_UPDATED,
-            &org_id,
-            &headers.user.uuid,
-            None,
-            headers.device.atype,
-        )
-        .await;
+        write_users(&state, &c.uuid, members).await;
+        write_groups(&state, &c.uuid, &body.groups).await;
+        changed(&state, &headers, &org_id, crate::api::events::event_type::COLLECTION_UPDATED).await;
     }
     (StatusCode::OK, Json(json!({})))
 }
