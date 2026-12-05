@@ -6,13 +6,16 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use chrono::{SecondsFormat, Utc};
+use std::collections::{HashMap, HashSet};
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::access::{self, CONFIRMED, Denied, Flags, Role, UserAccess, deny};
 use crate::api::notify::{kind, notify_user};
 use crate::auth::Headers;
-use crate::db::models::{Archive, CipherCollection, Cipher, Favorite, FolderCipher, Membership};
+use crate::db::models::{Archive, Attachment, CipherCollection, Cipher, Collection, Favorite, FolderCipher};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -66,10 +69,23 @@ pub fn routes() -> Router<AppState> {
         .route("/api/ciphers/admin", post(post_cipher))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AttachmentRekey {
+    #[serde(default, rename = "fileName")]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
 /// Wire shape for `/api/ciphers` POST/PUT bodies — Bitwarden client format.
 #[allow(dead_code)]
 #[derive(Deserialize)]
 pub(crate) struct CipherData {
+    #[serde(default)]
+    pub id: Option<String>,
+    /// `{attachmentId: {fileName, key}}`, sent when attachments are re-keyed.
+    #[serde(default)]
+    pub attachments2: Option<HashMap<String, AttachmentRekey>>,
     #[serde(default, rename = "folderId", alias = "folder_id", alias = "folderID")]
     pub folder_id: Option<String>,
     #[serde(default, rename = "organizationId", alias = "organization_id", alias = "organizationID")]
@@ -128,7 +144,7 @@ async fn folder_for_user_cipher(
         return None;
     }
     let user_folders = crate::db::models::Folder::find_by_user(&state.db, user_uuid).await.ok()?;
-    let owned: std::collections::HashSet<String> = user_folders.into_iter().map(|f| f.uuid).collect();
+    let owned: HashSet<String> = user_folders.into_iter().map(|f| f.uuid).collect();
     folder_ids.into_iter().find(|id| owned.contains(id))
 }
 
@@ -144,14 +160,14 @@ async fn set_cipher_folder(
         FolderCipher::list_by_cipher(&state.db, cipher_uuid).await,
         crate::db::models::Folder::find_by_user(&state.db, user_uuid).await,
     ) {
-        let owned: std::collections::HashSet<String> =
+        let owned: HashSet<String> =
             user_folders.into_iter().map(|f| f.uuid).collect();
         for fid in existing.iter().filter(|id| owned.contains(id.as_str())) {
             let _result = FolderCipher::unset(&state.db, cipher_uuid, fid).await;
         }
-    }
-    if let Some(fid) = folder_id.filter(|s| !s.is_empty()) {
-        let _result = FolderCipher::set(&state.db, cipher_uuid, fid).await;
+        if let Some(fid) = folder_id.filter(|s| owned.contains(*s)) {
+            let _result = FolderCipher::set(&state.db, cipher_uuid, fid).await;
+        }
     }
 }
 
@@ -171,10 +187,6 @@ fn parse_json_or_null(s: Option<&str>) -> Value {
     s.and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null)
 }
 
-pub(crate) fn cipher_to_json(c: &Cipher, favorite: bool) -> Value {
-    cipher_to_json_full(c, favorite, &[], None)
-}
-
 #[allow(dead_code)]
 pub(crate) fn cipher_to_json_with_collections(
     c: &Cipher,
@@ -182,27 +194,6 @@ pub(crate) fn cipher_to_json_with_collections(
     collection_ids: &[String],
 ) -> Value {
     cipher_to_json_full(c, favorite, collection_ids, None)
-}
-
-pub(crate) fn cipher_to_json_with_folder(
-    c: &Cipher,
-    favorite: bool,
-    collection_ids: &[String],
-    folder_id: Option<&str>,
-) -> Value {
-    cipher_to_json_full(c, favorite, collection_ids, folder_id)
-}
-
-/// Same as `cipher_to_json_with_folder`, but also resolves the cipher's
-/// attachments through R2 so the client gets a usable download URL each.
-pub(crate) async fn cipher_to_json_with_attachments_and_folder(
-    state: &AppState,
-    c: &Cipher,
-    favorite: bool,
-    collection_ids: &[String],
-    folder_id: Option<&str>,
-) -> Value {
-    cipher_to_json_with_attachments(state, c, favorite, collection_ids, folder_id).await
 }
 
 pub(crate) fn cipher_to_json_full(
@@ -285,136 +276,292 @@ fn cipher_to_json_inner(
     })
 }
 
+/// Collection ids of one cipher, restricted to collections of its own organisation.
+pub(crate) async fn cipher_collection_ids(state: &AppState, c: &Cipher) -> Vec<String> {
+    if c.organization_uuid.is_none() {
+        return Vec::new();
+    }
+    CipherCollection::list_by_cipher_same_org(&state.db, &c.uuid).await.unwrap_or_default()
+}
+
+/// Load a cipher and what the caller may do with it. No access reads as "not found".
+pub(crate) async fn load_cipher(
+    state: &AppState,
+    access: &UserAccess,
+    uuid: &str,
+) -> Result<(Cipher, Vec<String>, Flags), Denied> {
+    let cipher = Cipher::find_by_uuid(&state.db, uuid)
+        .await
+        .map_err(|_| access::db_error())?
+        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "Cipher not found"))?;
+    let cols = cipher_collection_ids(state, &cipher).await;
+    let flags = access.cipher(&cipher, &cols).ok_or_else(|| deny(StatusCode::NOT_FOUND, "Cipher not found"))?;
+    Ok((cipher, cols, flags))
+}
+
+async fn load_for_write(
+    state: &AppState,
+    access: &UserAccess,
+    uuid: &str,
+) -> Result<(Cipher, Vec<String>, Flags), Denied> {
+    let loaded = load_cipher(state, access, uuid).await?;
+    if !loaded.2.write() {
+        return Err(deny(StatusCode::BAD_REQUEST, "Cipher is not write accessible"));
+    }
+    Ok(loaded)
+}
+
+/// Everything a cipher response needs beyond the row itself, fetched for all of
+/// a user's candidate ciphers at once: lists must not query D1 per item.
+pub(crate) struct Extras {
+    /// cipher uuid -> collection ids of the cipher's own organisation
+    pub cols: HashMap<String, Vec<String>>,
+    favorites: HashSet<String>,
+    folders: HashMap<String, String>,
+    attachments: HashMap<String, Vec<Attachment>>,
+}
+
+/// Own ciphers and those of organisations where `?1` is confirmed.
+const IN_SCOPE: &str = "(x.user_uuid = ?1 OR x.organization_uuid IN \
+    (SELECT org_uuid FROM users_organizations WHERE user_uuid = ?1 AND status = 2))";
+
+impl Extras {
+    pub async fn load(state: &AppState, user_uuid: &str) -> Result<Self, Denied> {
+        #[derive(Deserialize)]
+        struct Pair {
+            cipher_uuid: String,
+            value: String,
+        }
+        async fn rows<T: serde::de::DeserializeOwned>(state: &AppState, user: &str, sql: String) -> Result<Vec<T>, Denied> {
+            let stmt = state
+                .db
+                .prepare(sql)
+                .bind(&[worker::wasm_bindgen::JsValue::from_str(user)])
+                .map_err(|_| access::db_error())?;
+            stmt.all().await.and_then(|r| r.results::<T>()).map_err(|_| access::db_error())
+        }
+
+        let mut cols: HashMap<String, Vec<String>> = HashMap::new();
+        let sql = format!(
+            "SELECT cc.cipher_uuid AS cipher_uuid, cc.collection_uuid AS value FROM ciphers_collections cc \
+             JOIN ciphers x ON x.uuid = cc.cipher_uuid \
+             JOIN collections c ON c.uuid = cc.collection_uuid AND c.org_uuid = x.organization_uuid WHERE {IN_SCOPE}"
+        );
+        for r in rows::<Pair>(state, user_uuid, sql).await? {
+            cols.entry(r.cipher_uuid).or_default().push(r.value);
+        }
+        let sql = "SELECT cipher_uuid, user_uuid AS value FROM favorites WHERE user_uuid = ?1".to_owned();
+        let favorites = rows::<Pair>(state, user_uuid, sql).await?.into_iter().map(|r| r.cipher_uuid).collect();
+        let sql = "SELECT fc.cipher_uuid AS cipher_uuid, fc.folder_uuid AS value FROM folders_ciphers fc \
+                   JOIN folders f ON f.uuid = fc.folder_uuid WHERE f.user_uuid = ?1"
+            .to_owned();
+        let folders = rows::<Pair>(state, user_uuid, sql).await?.into_iter().map(|r| (r.cipher_uuid, r.value)).collect();
+        let sql = format!("SELECT a.* FROM attachments a JOIN ciphers x ON x.uuid = a.cipher_uuid WHERE {IN_SCOPE}");
+        let mut attachments: HashMap<String, Vec<Attachment>> = HashMap::new();
+        for a in rows::<Attachment>(state, user_uuid, sql).await? {
+            attachments.entry(a.cipher_uuid.clone()).or_default().push(a);
+        }
+        Ok(Self { cols, favorites, folders, attachments })
+    }
+
+    pub fn collections(&self, cipher_uuid: &str) -> &[String] {
+        self.cols.get(cipher_uuid).map_or(&[], Vec::as_slice)
+    }
+
+    /// The response for one cipher as seen by `access.user_uuid`.
+    pub fn response(&self, state: &AppState, access: &UserAccess, c: &Cipher) -> Value {
+        let cols = self.collections(&c.uuid);
+        let attachments = self.attachments.get(&c.uuid).map_or(Value::Null, |rows| {
+            Value::Array(rows.iter().map(|a| crate::api::attachments::attachment_json(state, a)).collect())
+        });
+        let v = cipher_to_json_inner(
+            c,
+            self.favorites.contains(&c.uuid),
+            &access.visible_ids(c, cols),
+            self.folders.get(&c.uuid).map(String::as_str),
+            attachments,
+        );
+        with_flags(v, access, c, cols)
+    }
+}
+
+fn with_flags(mut v: Value, access: &UserAccess, c: &Cipher, cols: &[String]) -> Value {
+    let flags = access.cipher(c, cols).unwrap_or(Flags { read_only: true, hide_passwords: true, manage: false });
+    v["Edit"] = json!(flags.write());
+    v["ViewPassword"] = json!(!flags.hide_passwords);
+    v["permissions"] = json!({ "delete": flags.write(), "restore": flags.write() });
+    v
+}
+
+/// The response for a single cipher (use `Extras` for lists).
+pub(crate) async fn cipher_response(state: &AppState, access: &UserAccess, c: &Cipher) -> Value {
+    let cols = cipher_collection_ids(state, c).await;
+    let favorite = Favorite::is_favorite(&state.db, &access.user_uuid, &c.uuid).await.unwrap_or(false);
+    let folder = folder_for_user_cipher(state, &access.user_uuid, &c.uuid).await;
+    let v = cipher_to_json_with_attachments(state, c, favorite, &access.visible_ids(c, &cols), folder.as_deref()).await;
+    with_flags(v, access, c, &cols)
+}
+
+async fn respond(state: &AppState, user_uuid: &str, c: &Cipher) -> (StatusCode, Json<Value>) {
+    match access::load_access(state, user_uuid).await {
+        Ok(a) => (StatusCode::OK, Json(cipher_response(state, &a, c).await)),
+        Err(e) => e,
+    }
+}
+
+async fn changed(state: &AppState, headers: &Headers, c: &Cipher, notify_kind: i32, event: i32) {
+    notify_user(state, &headers.user.uuid, notify_kind, &c.uuid).await;
+    if let Some(org_id) = c.organization_uuid.as_deref() {
+        crate::api::notify::notify_org(state, org_id, notify_kind, &c.uuid).await;
+    }
+    crate::api::events::log_cipher_event(
+        state,
+        event,
+        &c.uuid,
+        &headers.user.uuid,
+        c.organization_uuid.as_deref(),
+        headers.device.atype,
+    )
+    .await;
+}
+
+fn apply_data(cipher: &mut Cipher, d: &CipherData) {
+    cipher.atype = d.atype;
+    cipher.name = d.name.clone();
+    cipher.notes = d.notes.clone();
+    cipher.fields = d.fields.as_ref().and_then(|v| serde_json::to_string(v).ok());
+    cipher.password_history = d.password_history.as_ref().and_then(|v| serde_json::to_string(v).ok());
+    cipher.reprompt = d.reprompt;
+    cipher.key = d.key.clone();
+    cipher.data = data_text_for(d);
+}
+
+async fn rekey_attachments(state: &AppState, cipher_uuid: &str, d: &CipherData) {
+    for (id, rekey) in d.attachments2.iter().flatten() {
+        if let Ok(Some(mut a)) = Attachment::find_by_id(&state.db, id).await
+            && a.cipher_uuid == cipher_uuid
+        {
+            if let Some(name) = rekey.file_name.clone() {
+                a.file_name = name;
+            }
+            if let Some(key) = rekey.key.clone() {
+                a.akey = Some(key);
+            }
+            let _save = a.save(&state.db).await;
+        }
+    }
+}
+
+/// The collections an item may be put in: all of `org_id`, all writable by the caller.
+async fn writable_targets(
+    state: &AppState,
+    access: &UserAccess,
+    org_id: &str,
+    ids: &[String],
+) -> Result<Vec<Collection>, Denied> {
+    if access.membership(org_id).is_none() {
+        return Err(deny(StatusCode::NOT_FOUND, "Organization not found"));
+    }
+    if ids.is_empty() {
+        return Err(deny(StatusCode::BAD_REQUEST, "collectionIds is required for org-owned ciphers"));
+    }
+    let cols = access::org_collections(state, org_id, ids).await?;
+    if cols.iter().any(|c| !access.collection_writable(c)) {
+        return Err(deny(StatusCode::BAD_REQUEST, "No rights to modify the collection"));
+    }
+    Ok(cols)
+}
+
 #[worker::send]
 async fn list_ciphers(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
 ) -> impl IntoResponse {
-    let ciphers = match Cipher::find_visible_to_user(&state.db, &headers.user.uuid).await {
-        Ok(c) => c,
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
     };
-    let favorites: std::collections::HashSet<String> = Favorite::cipher_uuids_for_user(&state.db, &headers.user.uuid)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let mut data = Vec::with_capacity(ciphers.len());
-    for c in &ciphers {
-        let coll_ids = if c.organization_uuid.is_some() {
-            CipherCollection::list_by_cipher(&state.db, &c.uuid).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let folder = folder_for_user_cipher(&state, &headers.user.uuid, &c.uuid).await;
-        data.push(
-            cipher_to_json_with_attachments(
-                &state,
-                c,
-                favorites.contains(&c.uuid),
-                &coll_ids,
-                folder.as_deref(),
-            )
-            .await,
-        );
-    }
+    let extras = match Extras::load(&state, &headers.user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers = match Cipher::find_visible(&state.db, &access, &extras).await {
+        Ok(c) => c,
+        Err(_) => return access::db_error(),
+    };
+    let data: Vec<Value> = ciphers.iter().map(|c| extras.response(&state, &access, c)).collect();
     (
         StatusCode::OK,
         Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })),
     )
 }
 
+/// Clients send either a bare cipher (personal) or `{cipher, collectionIds}`
+/// (`/ciphers/create` and `/ciphers/admin`, used for organisation items).
+fn parse_create(mut body: Value) -> Result<CipherData, Denied> {
+    let bad = |e: serde_json::Error| deny(StatusCode::UNPROCESSABLE_ENTITY, &format!("invalid cipher: {e}"));
+    let wrapper = body.get("cipher").or_else(|| body.get("Cipher")).is_some();
+    if !wrapper {
+        return serde_json::from_value(body).map_err(bad);
+    }
+    let ids = body
+        .get_mut("collectionIds")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    let inner = match body.get_mut("cipher") {
+        Some(v) => v.take(),
+        None => body["Cipher"].take(),
+    };
+    let mut data: CipherData = serde_json::from_value(inner).map_err(bad)?;
+    if !ids.is_null() {
+        data.collection_ids = Some(serde_json::from_value(ids).map_err(bad)?);
+    }
+    Ok(data)
+}
+
 #[worker::send]
 async fn post_cipher(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
-    Json(body): Json<CipherData>,
+    Json(raw): Json<Value>,
 ) -> impl IntoResponse {
-    if let Some(org_id) = body.organization_id.as_deref() {
-        // Caller must be a member of the org and the cipher must be linked to at
-        // least one collection in that org.
-        match Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id).await {
-            Ok(Some(_)) => (),
-            _ => return err_json(StatusCode::NOT_FOUND, "Organization not found"),
-        }
-        if body.collection_ids.as_ref().map_or(true, |c| c.is_empty()) {
-            return err_json(StatusCode::BAD_REQUEST, "collectionIds is required for org-owned ciphers");
-        }
+    let body = match parse_create(raw) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let org_id = body.organization_id.clone().filter(|s| !s.is_empty());
+    // Personal items are never linked to collections.
+    let mut targets = Vec::new();
+    if let Some(org_id) = org_id.as_deref() {
+        let ids = body.collection_ids.clone().unwrap_or_default();
+        targets = match writable_targets(&state, &access, org_id, &ids).await {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
     }
 
     let mut cipher = Cipher::new(body.atype, body.name.clone());
-    cipher.user_uuid = if body.organization_id.is_some() { None } else { Some(headers.user.uuid.clone()) };
-    cipher.organization_uuid = body.organization_id.clone();
-    cipher.key = body.key.clone();
-    cipher.notes = body.notes.clone();
-    cipher.fields = body.fields.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.password_history = body.password_history.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.reprompt = body.reprompt;
-    cipher.data = data_text_for(&body);
+    cipher.user_uuid = if org_id.is_some() { None } else { Some(headers.user.uuid.clone()) };
+    cipher.organization_uuid = org_id;
+    apply_data(&mut cipher, &body);
     if cipher.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
     }
-
-    let mut linked: Vec<String> = Vec::new();
-    if let Some(coll_ids) = body.collection_ids.as_ref() {
-        for cid in coll_ids {
-            if CipherCollection::set(&state.db, &cipher.uuid, cid).await.is_ok() {
-                linked.push(cid.clone());
-            }
+    for c in &targets {
+        if CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await.is_err() {
+            return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to link collection");
         }
     }
-
-    let favorite = body.favorite.unwrap_or(false);
-    if favorite && Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, true).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to set favorite");
+    if body.favorite.unwrap_or(false) && Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, true).await.is_err() {
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to set favorite");
     }
     set_cipher_folder(&state, &headers.user.uuid, &cipher.uuid, body.folder_id.as_deref()).await;
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_CREATE, &cipher.uuid).await;
-    if let Some(org_id) = cipher.organization_uuid.as_deref() {
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_CREATE, &cipher.uuid).await;
-    }
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_CREATED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        cipher.organization_uuid.as_deref(),
-        headers.device.atype,
-    )
-    .await;
-    (StatusCode::OK, Json(cipher_to_json_with_folder(&cipher, favorite, &linked, body.folder_id.as_deref())))
-}
-
-async fn load_owned_cipher(
-    state: &AppState,
-    headers: &Headers,
-    uuid: &str,
-) -> Result<Cipher, (StatusCode, Json<Value>)> {
-    let cipher = Cipher::find_by_uuid(&state.db, uuid)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Cipher not found"))?;
-
-    // User-owned cipher: only the owner can read/write.
-    if let Some(owner) = cipher.user_uuid.as_deref() {
-        if owner == headers.user.uuid {
-            return Ok(cipher);
-        }
-        return Err(err_json(StatusCode::NOT_FOUND, "Cipher not found"));
-    }
-
-    // Org-owned cipher: any active member of the org can read/write (no
-    // per-collection ACLs yet — phase 5 follow-up).
-    if let Some(org) = cipher.organization_uuid.as_deref()
-        && Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org)
-            .await
-            .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-            .is_some()
-    {
-        return Ok(cipher);
-    }
-
-    Err(err_json(StatusCode::NOT_FOUND, "Cipher not found"))
+    changed(&state, &headers, &cipher, kind::SYNC_CIPHER_CREATE, crate::api::events::event_type::CIPHER_CREATED).await;
+    respond(&state, &headers.user.uuid, &cipher).await
 }
 
 #[worker::send]
@@ -423,21 +570,14 @@ async fn get_cipher(
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
         Err(e) => return e,
     };
-    let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    let coll_ids = if cipher.organization_uuid.is_some() {
-        CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    (
-        StatusCode::OK,
-        Json(cipher_to_json_with_attachments(&state, &cipher, favorite, &coll_ids, folder.as_deref()).await),
-    )
+    match load_cipher(&state, &access, &uuid).await {
+        Ok((c, _, _)) => (StatusCode::OK, Json(cipher_response(&state, &access, &c).await)),
+        Err(e) => e,
+    }
 }
 
 #[worker::send]
@@ -447,49 +587,64 @@ async fn put_cipher(
     Path(uuid): Path<String>,
     Json(body): Json<CipherData>,
 ) -> impl IntoResponse {
-    let mut cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
         Err(e) => return e,
     };
-    cipher.atype = body.atype;
-    cipher.name = body.name.clone();
-    cipher.notes = body.notes.clone();
-    cipher.fields = body.fields.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.password_history = body.password_history.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.reprompt = body.reprompt;
-    cipher.key = body.key.clone();
-    cipher.data = data_text_for(&body);
-    if cipher.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
+    let mut cipher = match load_for_write(&state, &access, &uuid).await {
+        Ok((c, _, _)) => c,
+        Err(e) => return e,
+    };
+    // An update never moves an item between owners; that is what /share is for.
+    if cipher.organization_uuid.is_some()
+        && cipher.organization_uuid.as_deref() != body.organization_id.as_deref()
+    {
+        return deny(StatusCode::BAD_REQUEST, "Organization mismatch. Please resync the client");
     }
+    if cipher.organization_uuid.is_none() && body.organization_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        return deny(StatusCode::BAD_REQUEST, "Use share to move an item into an organization");
+    }
+    apply_data(&mut cipher, &body);
+    if cipher.save(&state.db).await.is_err() {
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
+    }
+    rekey_attachments(&state, &cipher.uuid, &body).await;
     if let Some(fav) = body.favorite {
         let _result = Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, fav).await;
     }
     // The PUT body always carries folderId — explicit null clears the folder.
     set_cipher_folder(&state, &headers.user.uuid, &cipher.uuid, body.folder_id.as_deref()).await;
-    let favorite =
-        Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    let coll_ids = if cipher.organization_uuid.is_some() {
-        CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    // Fan out to every confirmed org member so co-owners see the change live.
-    if let Some(org_id) = cipher.organization_uuid.as_deref() {
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
+    changed(&state, &headers, &cipher, kind::SYNC_CIPHER_UPDATE, crate::api::events::event_type::CIPHER_UPDATED).await;
+    respond(&state, &headers.user.uuid, &cipher).await
+}
+
+/// Load every id with write access, or fail the whole request before touching anything.
+async fn load_all_for_write(state: &AppState, user_uuid: &str, ids: &[String]) -> Result<Vec<Cipher>, Denied> {
+    let access = access::load_access(state, user_uuid).await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(load_for_write(state, &access, id).await?.0);
     }
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_UPDATED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        cipher.organization_uuid.as_deref(),
-        headers.device.atype,
-    )
-    .await;
-    (StatusCode::OK, Json(cipher_to_json_with_folder(&cipher, favorite, &coll_ids, folder.as_deref())))
+    Ok(out)
+}
+
+/// `deleted_at = Some(now)` is trash, `None` is restore.
+async fn set_trashed(state: &AppState, headers: &Headers, ids: &[String], trashed: bool) -> Result<Vec<Cipher>, Denied> {
+    let mut ciphers = load_all_for_write(state, &headers.user.uuid, ids).await?;
+    let now = now_iso();
+    for cipher in &mut ciphers {
+        cipher.deleted_at = trashed.then(|| now.clone());
+        if cipher.save(&state.db).await.is_err() {
+            return Err(deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher"));
+        }
+        let event = if trashed {
+            crate::api::events::event_type::CIPHER_SOFT_DELETED
+        } else {
+            crate::api::events::event_type::CIPHER_RESTORED
+        };
+        changed(state, headers, cipher, kind::SYNC_CIPHER_UPDATE, event).await;
+    }
+    Ok(ciphers)
 }
 
 #[worker::send]
@@ -498,28 +653,10 @@ async fn delete_cipher_soft(
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let mut cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    cipher.deleted_at = Some(now_iso());
-    if cipher.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to soft-delete cipher");
+    match set_trashed(&state, &headers, &[uuid], true).await {
+        Ok(_) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    if let Some(org_id) = cipher.organization_uuid.as_deref() {
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    }
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_SOFT_DELETED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        cipher.organization_uuid.as_deref(),
-        headers.device.atype,
-    )
-    .await;
-    (StatusCode::OK, Json(json!({})))
 }
 
 #[worker::send]
@@ -528,30 +665,31 @@ async fn restore_cipher(
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let mut cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    cipher.deleted_at = None;
-    if cipher.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to restore cipher");
+    match set_trashed(&state, &headers, &[uuid], false).await {
+        Ok(c) => respond(&state, &headers.user.uuid, &c[0]).await,
+        Err(e) => e,
     }
-    let favorite =
-        Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    if let Some(org_id) = cipher.organization_uuid.as_deref() {
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
+}
+
+/// Remove a cipher with everything hanging off it (D1 does not cascade).
+pub(crate) async fn destroy_cipher(state: &AppState, cipher: Cipher) -> bool {
+    if let Ok(attachments) = Attachment::find_by_cipher(&state.db, &cipher.uuid).await {
+        for a in attachments {
+            let _r2 = state.attachments.delete(format!("{}/{}", cipher.uuid, a.id)).await;
+            let _row = a.delete(&state.db).await;
+        }
     }
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_RESTORED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        cipher.organization_uuid.as_deref(),
-        headers.device.atype,
-    )
-    .await;
-    (StatusCode::OK, Json(cipher_to_json(&cipher, favorite)))
+    let id = worker::wasm_bindgen::JsValue::from_str(&cipher.uuid);
+    for sql in [
+        "DELETE FROM ciphers_collections WHERE cipher_uuid = ?1",
+        "DELETE FROM folders_ciphers WHERE cipher_uuid = ?1",
+        "DELETE FROM favorites WHERE cipher_uuid = ?1",
+    ] {
+        if let Ok(stmt) = state.db.prepare(sql).bind(&[id.clone()]) {
+            let _run = stmt.run().await;
+        }
+    }
+    cipher.delete(&state.db).await.is_ok()
 }
 
 #[worker::send]
@@ -560,23 +698,14 @@ async fn delete_cipher_hard(
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
+    let cipher = match load_all_for_write(&state, &headers.user.uuid, &[uuid]).await {
+        Ok(mut c) => c.remove(0),
         Err(e) => return e,
     };
-    let _result = Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, false).await;
     let cipher_uuid = cipher.uuid.clone();
     let cipher_org = cipher.organization_uuid.clone();
-    // Best-effort R2 cleanup: drop every attachment object before the row goes.
-    if let Ok(attachments) = crate::db::models::Attachment::find_by_cipher(&state.db, &cipher_uuid).await {
-        for a in attachments {
-            let key = format!("{cipher_uuid}/{}", a.id);
-            let _r2 = state.attachments.delete(key).await;
-            let _row = a.delete(&state.db).await;
-        }
-    }
-    if cipher.delete(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete cipher");
+    if !destroy_cipher(&state, cipher).await {
+        return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete cipher");
     }
     notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_DELETE, &cipher_uuid).await;
     if let Some(org_id) = cipher_org.as_deref() {
@@ -609,36 +738,21 @@ async fn put_cipher_partial(
     Path(uuid): Path<String>,
     Json(body): Json<PartialUpdate>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
+    // Folder and favourite are per-user, so read access is enough.
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let cipher = match load_cipher(&state, &access, &uuid).await {
+        Ok((c, _, _)) => c,
         Err(e) => return e,
     };
     set_cipher_folder(&state, &headers.user.uuid, &cipher.uuid, body.folder_id.as_deref()).await;
     if let Some(fav) = body.favorite {
         let _result = Favorite::set(&state.db, &headers.user.uuid, &cipher.uuid, fav).await;
     }
-    let favorite =
-        Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    let coll_ids = if cipher.organization_uuid.is_some() {
-        CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    if let Some(org_id) = cipher.organization_uuid.as_deref() {
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    }
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_UPDATED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        cipher.organization_uuid.as_deref(),
-        headers.device.atype,
-    )
-    .await;
-    (StatusCode::OK, Json(cipher_to_json_with_folder(&cipher, favorite, &coll_ids, folder.as_deref())))
+    (StatusCode::OK, Json(cipher_response(&state, &access, &cipher).await))
 }
 
 #[derive(Deserialize)]
@@ -654,56 +768,96 @@ async fn put_cipher_collections(
     Path(uuid): Path<String>,
     Json(body): Json<CollectionsBody>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let (cipher, current, flags) = match load_cipher(&state, &access, &uuid).await {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    if !flags.editable() {
+        return deny(StatusCode::BAD_REQUEST, "Collection cannot be changed");
+    }
+    let Some(org_id) = cipher.organization_uuid.as_deref() else {
+        return deny(StatusCode::BAD_REQUEST, "Cipher is not org-owned");
+    };
+    // Only the difference to what the caller can see changes; links in
+    // collections hidden from them are left alone.
+    let visible: HashSet<String> = access.visible_ids(&cipher, &current).into_iter().collect();
+    let posted: HashSet<String> = body.collection_ids.iter().cloned().collect();
+    let diff: Vec<String> = posted.symmetric_difference(&visible).cloned().collect();
+    let cols = match access::org_collections(&state, org_id, &diff).await {
         Ok(c) => c,
         Err(e) => return e,
     };
-    let Some(org_id) = cipher.organization_uuid.as_deref() else {
-        return err_json(StatusCode::BAD_REQUEST, "Cipher is not org-owned");
-    };
-
-    // Wipe existing links and re-attach exactly the requested set. Upstream
-    // does the diff but the round-trip is short and idempotent.
-    if let Ok(existing) = CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await {
-        for cid in existing {
-            let _result = CipherCollection::unset(&state.db, &cipher.uuid, &cid).await;
+    if cols.iter().any(|c| !access.collection_writable(c)) {
+        return deny(StatusCode::BAD_REQUEST, "No rights to modify the collection");
+    }
+    for c in &cols {
+        if posted.contains(&c.uuid) {
+            let _set = CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await;
+        } else {
+            let _unset = CipherCollection::unset(&state.db, &cipher.uuid, &c.uuid).await;
         }
     }
-    for cid in &body.collection_ids {
-        let _result = CipherCollection::set(&state.db, &cipher.uuid, cid).await;
-    }
-
-    let favorite =
-        Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_UPDATED_COLLECTIONS,
-        &cipher.uuid,
-        &headers.user.uuid,
-        Some(org_id),
-        headers.device.atype,
-    )
-    .await;
-    (
-        StatusCode::OK,
-        Json(cipher_to_json_with_folder(
-            &cipher,
-            favorite,
-            &body.collection_ids,
-            folder.as_deref(),
-        )),
-    )
+    changed(&state, &headers, &cipher, kind::SYNC_CIPHER_UPDATE, crate::api::events::event_type::CIPHER_UPDATED_COLLECTIONS).await;
+    respond(&state, &headers.user.uuid, &cipher).await
 }
 
 #[derive(Deserialize)]
 struct ShareCipherBody {
-    #[serde(rename = "cipher")]
+    #[serde(rename = "cipher", alias = "Cipher")]
     cipher: CipherData,
     #[serde(rename = "collectionIds", alias = "collection_ids", alias = "CollectionIds")]
     collection_ids: Vec<String>,
+}
+
+/// Check a share without writing anything.
+async fn check_share(
+    state: &AppState,
+    access: &UserAccess,
+    uuid: &str,
+    data: &CipherData,
+    collection_ids: &[String],
+) -> Result<(Cipher, String, Vec<Collection>), Denied> {
+    let (cipher, _, flags) = load_cipher(state, access, uuid).await?;
+    if !flags.write() {
+        return Err(deny(StatusCode::BAD_REQUEST, "Cipher is not write accessible"));
+    }
+    let org_id = data
+        .organization_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| deny(StatusCode::BAD_REQUEST, "organizationId is required to share"))?;
+    if cipher.organization_uuid.as_ref().is_some_and(|o| *o != org_id) {
+        return Err(deny(StatusCode::BAD_REQUEST, "Organization mismatch. Please resync the client"));
+    }
+    let targets = writable_targets(state, access, &org_id, collection_ids).await?;
+    Ok((cipher, org_id, targets))
+}
+
+async fn apply_share(
+    state: &AppState,
+    headers: &Headers,
+    mut cipher: Cipher,
+    org_id: String,
+    targets: &[Collection],
+    data: &CipherData,
+) -> Result<Cipher, Denied> {
+    cipher.organization_uuid = Some(org_id);
+    cipher.user_uuid = None;
+    // The body carries the version re-encrypted for the organisation key.
+    apply_data(&mut cipher, data);
+    if cipher.save(&state.db).await.is_err() {
+        return Err(deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher"));
+    }
+    rekey_attachments(state, &cipher.uuid, data).await;
+    for c in targets {
+        let _set = CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await;
+    }
+    changed(state, headers, &cipher, kind::SYNC_CIPHER_UPDATE, crate::api::events::event_type::CIPHER_SHARED).await;
+    Ok(cipher)
 }
 
 #[worker::send]
@@ -713,75 +867,19 @@ async fn share_cipher(
     Path(uuid): Path<String>,
     Json(body): Json<ShareCipherBody>,
 ) -> impl IntoResponse {
-    let mut cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
         Err(e) => return e,
     };
-    let Some(org_id) = body.cipher.organization_id.as_deref().filter(|s| !s.is_empty()) else {
-        return err_json(StatusCode::BAD_REQUEST, "organizationId is required to share");
-    };
-    if body.collection_ids.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "collectionIds is required to share");
+    let (cipher, org_id, targets) =
+        match check_share(&state, &access, &uuid, &body.cipher, &body.collection_ids).await {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    match apply_share(&state, &headers, cipher, org_id, &targets, &body.cipher).await {
+        Ok(c) => respond(&state, &headers.user.uuid, &c).await,
+        Err(e) => e,
     }
-    if Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return err_json(StatusCode::NOT_FOUND, "Organization not found");
-    }
-
-    cipher.organization_uuid = Some(org_id.to_owned());
-    cipher.user_uuid = None;
-    // The body carries the re-encrypted version of the cipher data + key for
-    // the new org's key. Apply those if present.
-    cipher.atype = body.cipher.atype;
-    cipher.name = body.cipher.name.clone();
-    cipher.notes = body.cipher.notes.clone();
-    cipher.fields = body.cipher.fields.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.password_history =
-        body.cipher.password_history.as_ref().and_then(|v| serde_json::to_string(v).ok());
-    cipher.reprompt = body.cipher.reprompt;
-    cipher.key = body.cipher.key.clone();
-    cipher.data = data_text_for(&body.cipher);
-    if cipher.save(&state.db).await.is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
-    }
-
-    // Wipe any prior collections, attach the new ones.
-    if let Ok(existing) = CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await {
-        for cid in existing {
-            let _result = CipherCollection::unset(&state.db, &cipher.uuid, &cid).await;
-        }
-    }
-    for cid in &body.collection_ids {
-        let _result = CipherCollection::set(&state.db, &cipher.uuid, cid).await;
-    }
-
-    let favorite =
-        Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    crate::api::events::log_cipher_event(
-        &state,
-        crate::api::events::event_type::CIPHER_SHARED,
-        &cipher.uuid,
-        &headers.user.uuid,
-        Some(org_id),
-        headers.device.atype,
-    )
-    .await;
-    (
-        StatusCode::OK,
-        Json(cipher_to_json_with_folder(
-            &cipher,
-            favorite,
-            &body.collection_ids,
-            folder.as_deref(),
-        )),
-    )
 }
 
 #[derive(Deserialize)]
@@ -796,27 +894,10 @@ async fn bulk_delete_soft(
     headers: Headers,
     Json(body): Json<BulkIds>,
 ) -> impl IntoResponse {
-    let now = now_iso();
-    for id in &body.ids {
-        if let Ok(mut cipher) = load_owned_cipher(&state, &headers, id).await.map_err(|_| ()) {
-            cipher.deleted_at = Some(now.clone());
-            let _result = cipher.save(&state.db).await;
-            notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-            if let Some(org_id) = cipher.organization_uuid.as_deref() {
-                crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-            }
-            crate::api::events::log_cipher_event(
-                &state,
-                crate::api::events::event_type::CIPHER_SOFT_DELETED,
-                &cipher.uuid,
-                &headers.user.uuid,
-                cipher.organization_uuid.as_deref(),
-                headers.device.atype,
-            )
-            .await;
-        }
+    match set_trashed(&state, &headers, &body.ids, true).await {
+        Ok(_) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    (StatusCode::OK, Json(json!({})))
 }
 
 #[worker::send]
@@ -825,36 +906,17 @@ async fn bulk_restore(
     headers: Headers,
     Json(body): Json<BulkIds>,
 ) -> impl IntoResponse {
+    let ciphers = match set_trashed(&state, &headers, &body.ids, false).await {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let mut data = Vec::new();
-    for id in &body.ids {
-        if let Ok(mut cipher) = load_owned_cipher(&state, &headers, id).await.map_err(|_| ()) {
-            cipher.deleted_at = None;
-            if cipher.save(&state.db).await.is_ok() {
-                let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid)
-                    .await
-                    .unwrap_or(false);
-                let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-                let coll = if cipher.organization_uuid.is_some() {
-                    CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                data.push(cipher_to_json_with_folder(&cipher, favorite, &coll, folder.as_deref()));
-                notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-                if let Some(org_id) = cipher.organization_uuid.as_deref() {
-                    crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-                }
-                crate::api::events::log_cipher_event(
-                    &state,
-                    crate::api::events::event_type::CIPHER_RESTORED,
-                    &cipher.uuid,
-                    &headers.user.uuid,
-                    cipher.organization_uuid.as_deref(),
-                    headers.device.atype,
-                )
-                .await;
-            }
-        }
+    for c in &ciphers {
+        data.push(cipher_response(&state, &access, c).await);
     }
     (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
 }
@@ -873,8 +935,12 @@ async fn bulk_move(
     headers: Headers,
     Json(body): Json<BulkMoveBody>,
 ) -> impl IntoResponse {
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     for id in &body.ids {
-        if (load_owned_cipher(&state, &headers, id).await).is_ok() {
+        if load_cipher(&state, &access, id).await.is_ok() {
             set_cipher_folder(&state, &headers.user.uuid, id, body.folder_id.as_deref()).await;
             notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, id).await;
         }
@@ -882,14 +948,19 @@ async fn bulk_move(
     (StatusCode::OK, Json(json!({})))
 }
 
+/// Official clients send `{ciphers: [...], collectionIds}` (each cipher
+/// re-encrypted). `{ids, organizationId, collectionIds}` is the form this port
+/// had before and stays accepted.
 #[derive(Deserialize)]
 struct BulkShareBody {
-    #[serde(rename = "ids", default)]
+    #[serde(default, alias = "Ciphers")]
+    ciphers: Vec<CipherData>,
+    #[serde(default)]
     ids: Vec<String>,
     #[serde(default, rename = "organizationId", alias = "organization_id")]
     organization_id: Option<String>,
     #[serde(default, rename = "collectionIds", alias = "collection_ids")]
-    collection_ids: Option<Vec<String>>,
+    collection_ids: Vec<String>,
 }
 
 #[worker::send]
@@ -898,37 +969,54 @@ async fn bulk_share(
     headers: Headers,
     Json(body): Json<BulkShareBody>,
 ) -> impl IntoResponse {
-    let Some(org_id) = body.organization_id.as_deref().filter(|s| !s.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "Message": "organizationId is required" })));
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
     };
-    let coll_ids = body.collection_ids.unwrap_or_default();
+    if !body.ciphers.is_empty() {
+        let mut checked = Vec::new();
+        for data in &body.ciphers {
+            let Some(id) = data.id.as_deref() else {
+                return deny(StatusCode::BAD_REQUEST, "Request missing ids field");
+            };
+            match check_share(&state, &access, id, data, &body.collection_ids).await {
+                Ok(v) => checked.push((v, data)),
+                Err(e) => return e,
+            }
+        }
+        for ((cipher, org_id, targets), data) in checked {
+            if let Err(e) = apply_share(&state, &headers, cipher, org_id, &targets, data).await {
+                return e;
+            }
+        }
+        return (StatusCode::OK, Json(json!({})));
+    }
+
+    let Some(org_id) = body.organization_id.as_deref().filter(|s| !s.is_empty()) else {
+        return deny(StatusCode::BAD_REQUEST, "organizationId is required");
+    };
+    let targets = match writable_targets(&state, &access, org_id, &body.collection_ids).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mut ciphers = Vec::new();
     for id in &body.ids {
-        let mut cipher = match load_owned_cipher(&state, &headers, id).await {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
+        match load_for_write(&state, &access, id).await {
+            Ok((c, _, _)) if c.organization_uuid.as_deref().is_none_or(|o| o == org_id) => ciphers.push(c),
+            Ok(_) => return deny(StatusCode::BAD_REQUEST, "Organization mismatch"),
+            Err(e) => return e,
+        }
+    }
+    for mut cipher in ciphers {
         cipher.organization_uuid = Some(org_id.to_owned());
+        cipher.user_uuid = None;
         if cipher.save(&state.db).await.is_err() {
-            continue;
+            return deny(StatusCode::INTERNAL_SERVER_ERROR, "failed to save cipher");
         }
-        let existing = CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default();
-        for cid in &existing {
-            let _result = CipherCollection::unset(&state.db, &cipher.uuid, cid).await;
+        for c in &targets {
+            let _set = CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await;
         }
-        for cid in &coll_ids {
-            let _result = CipherCollection::set(&state.db, &cipher.uuid, cid).await;
-        }
-        notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-        crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-        crate::api::events::log_cipher_event(
-            &state,
-            crate::api::events::event_type::CIPHER_SHARED,
-            &cipher.uuid,
-            &headers.user.uuid,
-            Some(org_id),
-            headers.device.atype,
-        )
-        .await;
+        changed(&state, &headers, &cipher, kind::SYNC_CIPHER_UPDATE, crate::api::events::event_type::CIPHER_SHARED).await;
     }
     (StatusCode::OK, Json(json!({})))
 }
@@ -949,49 +1037,71 @@ async fn bulk_collections(
     headers: Headers,
     Json(body): Json<BulkCollectionsBody>,
 ) -> impl IntoResponse {
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let mut cols = Vec::new();
+    for id in &body.collection_ids {
+        match Collection::find_by_uuid(&state.db, id).await {
+            Ok(Some(c)) if access.collection_writable(&c) => cols.push(c),
+            _ => return deny(StatusCode::BAD_REQUEST, "No rights to modify the collection"),
+        }
+    }
     let remove = body.remove_collections.unwrap_or(false);
     for id in &body.cipher_ids {
-        let cipher = match load_owned_cipher(&state, &headers, id).await {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for cid in &body.collection_ids {
+        let Ok((cipher, _, flags)) = load_cipher(&state, &access, id).await else { continue };
+        if !flags.editable() {
+            continue;
+        }
+        for c in &cols {
+            // Never link across organisations.
+            if cipher.organization_uuid.as_deref() != Some(c.org_uuid.as_str()) {
+                continue;
+            }
             if remove {
-                let _result = CipherCollection::unset(&state.db, &cipher.uuid, cid).await;
+                let _unset = CipherCollection::unset(&state.db, &cipher.uuid, &c.uuid).await;
             } else {
-                let _result = CipherCollection::set(&state.db, &cipher.uuid, cid).await;
+                let _set = CipherCollection::set(&state.db, &cipher.uuid, &c.uuid).await;
             }
         }
-        notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-        if let Some(org_id) = cipher.organization_uuid.as_deref() {
-            crate::api::notify::notify_org(&state, org_id, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-        }
-        crate::api::events::log_cipher_event(
-            &state,
-            crate::api::events::event_type::CIPHER_UPDATED_COLLECTIONS,
-            &cipher.uuid,
-            &headers.user.uuid,
-            cipher.organization_uuid.as_deref(),
-            headers.device.atype,
-        )
-        .await;
+        changed(&state, &headers, &cipher, kind::SYNC_CIPHER_UPDATE, crate::api::events::event_type::CIPHER_UPDATED_COLLECTIONS).await;
     }
     (StatusCode::OK, Json(json!({})))
 }
 
+#[derive(Deserialize, Default)]
+struct OrgQuery {
+    #[serde(default, rename = "organizationId", alias = "organization_id")]
+    organization_id: Option<String>,
+}
+
+/// Admin console: every item of one organisation, for members with full access.
 #[worker::send]
 async fn list_org_ciphers(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
+    axum::extract::Query(q): axum::extract::Query<OrgQuery>,
 ) -> impl IntoResponse {
-    let ciphers = Cipher::find_visible_to_user(&state.db, &headers.user.uuid).await.unwrap_or_default();
-    let mut data = Vec::new();
-    for c in ciphers.into_iter().filter(|c| c.organization_uuid.is_some()) {
-        let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &c.uuid).await.unwrap_or(false);
-        let coll = CipherCollection::list_by_cipher(&state.db, &c.uuid).await.unwrap_or_default();
-        let folder = folder_for_user_cipher(&state, &headers.user.uuid, &c.uuid).await;
-        data.push(cipher_to_json_with_folder(&c, favorite, &coll, folder.as_deref()));
+    let Some(org_id) = q.organization_id else {
+        return deny(StatusCode::BAD_REQUEST, "organizationId is required");
+    };
+    if let Err(e) = access::require(&state, &headers.user.uuid, &org_id, Role::Manager).await {
+        return e;
     }
+    let access = match access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if !access.full(&org_id) {
+        return deny(StatusCode::BAD_REQUEST, "Full organization access required");
+    }
+    let extras = match Extras::load(&state, &headers.user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers = Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default();
+    let data: Vec<Value> = ciphers.iter().map(|c| extras.response(&state, &access, c)).collect();
     (
         StatusCode::OK,
         Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })),
@@ -1006,7 +1116,7 @@ struct PurgeBody {
 
 #[derive(Deserialize, Default)]
 struct PurgeQuery {
-    #[serde(default, alias = "organizationId")]
+    #[serde(default, rename = "organizationId", alias = "organization_id")]
     organization_id: Option<String>,
 }
 
@@ -1028,15 +1138,12 @@ async fn purge_user_ciphers(
     // Org-scoped purge: only the org Owner may run it. Mirrors upstream's
     // /ciphers/purge?organization=... shape.
     if let Some(org_id) = q.organization_id.as_deref() {
-        use crate::db::models::Membership;
-        let m = match Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id).await {
-            Ok(Some(m)) if m.atype == 0 => m,
-            _ => return err_json(StatusCode::FORBIDDEN, "Owner access required"),
-        };
-        drop(m);
+        if let Err(e) = access::require(&state, &headers.user.uuid, org_id, Role::Owner).await {
+            return e;
+        }
         let ciphers = Cipher::find_by_org(&state.db, org_id).await.unwrap_or_default();
         for c in ciphers {
-            if let Ok(attachments) = crate::db::models::Attachment::find_by_cipher(&state.db, &c.uuid).await {
+            if let Ok(attachments) = Attachment::find_by_cipher(&state.db, &c.uuid).await {
                 for a in attachments {
                     let key = format!("{}/{}", c.uuid, a.id);
                     let _r2 = state.attachments.delete(key).await;
@@ -1063,7 +1170,7 @@ async fn purge_user_ciphers(
     for c in ciphers {
         // Best-effort: delete every attachment from R2 first so the user
         // doesn't pay storage for orphaned files, then drop the rows.
-        if let Ok(attachments) = crate::db::models::Attachment::find_by_cipher(&state.db, &c.uuid).await {
+        if let Ok(attachments) = Attachment::find_by_cipher(&state.db, &c.uuid).await {
             for a in attachments {
                 let key = format!("{}/{}", c.uuid, a.id);
                 let _r2 = state.attachments.delete(key).await;
@@ -1124,19 +1231,21 @@ struct FolderRelation {
 async fn import_ciphers(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
-    Json(body): Json<ImportBody>,
+    axum::extract::Query(q): axum::extract::Query<OrgQuery>,
+    Json(mut body): Json<ImportBody>,
 ) -> impl IntoResponse {
-    // If targeting an organization, ensure the caller is an admin/manager+ of
-    // that org. Personal imports skip this check.
+    // The web vault names the target organisation in the query string.
+    if q.organization_id.is_some() {
+        body.organization_id = q.organization_id;
+    }
+    // Organisation imports create collections and items, so they need full access.
     if let Some(org_id) = body.organization_id.as_deref().filter(|s| !s.is_empty()) {
-        let m = match Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id).await {
-            Ok(Some(m)) => m,
-            _ => return err_json(StatusCode::FORBIDDEN, "Not a member of that organization"),
+        let access = match access::load_access(&state, &headers.user.uuid).await {
+            Ok(a) => a,
+            Err(e) => return e,
         };
-        // Owner=0, Admin=1, Manager=3 (per upstream MembershipType). Users
-        // import only to personal vault.
-        if m.atype > 3 {
-            return err_json(StatusCode::FORBIDDEN, "Insufficient permissions to import to organization");
+        if access.membership(org_id).is_none_or(|m| m.status != CONFIRMED) || !access.full(org_id) {
+            return err_json(StatusCode::BAD_REQUEST, "Insufficient permissions to import to organization");
         }
     }
 
@@ -1157,7 +1266,7 @@ async fn import_ciphers(
     let mut collection_ids: Vec<String> = Vec::with_capacity(body.collections.len());
     if let Some(org_id) = target_org.as_deref() {
         for col in &body.collections {
-            let mut c = crate::db::models::Collection::new(org_id.to_owned(), col.name.clone());
+            let mut c = Collection::new(org_id.to_owned(), col.name.clone());
             c.external_id = col.external_id.clone();
             if c.save(&state.db).await.is_err() {
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, "failed to save collection");
@@ -1233,26 +1342,33 @@ async fn import_ciphers(
     (StatusCode::OK, Json(json!({})))
 }
 
+async fn set_archived(state: AppState, headers: Headers, ids: &[String], archived: bool) -> Result<(UserAccess, Vec<Cipher>), Denied> {
+    // Archive is a per-user view flag, so read access is enough.
+    let access = access::load_access(&state, &headers.user.uuid).await?;
+    let mut out = Vec::new();
+    for id in ids {
+        let (cipher, _, _) = load_cipher(&state, &access, id).await?;
+        if archived {
+            let _set = Archive::set(&state.db, &headers.user.uuid, &cipher.uuid).await;
+        } else {
+            let _unset = Archive::unset(&state.db, &headers.user.uuid, &cipher.uuid).await;
+        }
+        notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
+        out.push(cipher);
+    }
+    Ok((access, out))
+}
+
 #[worker::send]
 async fn archive_cipher(
     AxumState(state): AxumState<AppState>,
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    let _set = Archive::set(&state.db, &headers.user.uuid, &cipher.uuid).await;
-    let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    let coll = if cipher.organization_uuid.is_some() {
-        CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    (StatusCode::OK, Json(cipher_to_json_with_folder(&cipher, favorite, &coll, folder.as_deref())))
+    match set_archived(state.clone(), headers, &[uuid], true).await {
+        Ok((a, c)) => (StatusCode::OK, Json(cipher_response(&state, &a, &c[0]).await)),
+        Err(e) => e,
+    }
 }
 
 #[worker::send]
@@ -1261,20 +1377,10 @@ async fn unarchive_cipher(
     headers: Headers,
     Path(uuid): Path<String>,
 ) -> impl IntoResponse {
-    let cipher = match load_owned_cipher(&state, &headers, &uuid).await {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    let _unset = Archive::unset(&state.db, &headers.user.uuid, &cipher.uuid).await;
-    let favorite = Favorite::is_favorite(&state.db, &headers.user.uuid, &cipher.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(&state, &headers.user.uuid, &cipher.uuid).await;
-    let coll = if cipher.organization_uuid.is_some() {
-        CipherCollection::list_by_cipher(&state.db, &cipher.uuid).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, &cipher.uuid).await;
-    (StatusCode::OK, Json(cipher_to_json_with_folder(&cipher, favorite, &coll, folder.as_deref())))
+    match set_archived(state.clone(), headers, &[uuid], false).await {
+        Ok((a, c)) => (StatusCode::OK, Json(cipher_response(&state, &a, &c[0]).await)),
+        Err(e) => e,
+    }
 }
 
 #[worker::send]
@@ -1283,13 +1389,10 @@ async fn bulk_archive(
     headers: Headers,
     Json(body): Json<BulkIds>,
 ) -> impl IntoResponse {
-    for id in &body.ids {
-        if (load_owned_cipher(&state, &headers, id).await).is_ok() {
-            let _set = Archive::set(&state.db, &headers.user.uuid, id).await;
-            notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, id).await;
-        }
+    match set_archived(state, headers, &body.ids, true).await {
+        Ok(_) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    (StatusCode::OK, Json(json!({})))
 }
 
 #[worker::send]
@@ -1298,11 +1401,8 @@ async fn bulk_unarchive(
     headers: Headers,
     Json(body): Json<BulkIds>,
 ) -> impl IntoResponse {
-    for id in &body.ids {
-        if (load_owned_cipher(&state, &headers, id).await).is_ok() {
-            let _unset = Archive::unset(&state.db, &headers.user.uuid, id).await;
-            notify_user(&state, &headers.user.uuid, kind::SYNC_CIPHER_UPDATE, id).await;
-        }
+    match set_archived(state, headers, &body.ids, false).await {
+        Ok(_) => (StatusCode::OK, Json(json!({}))),
+        Err(e) => e,
     }
-    (StatusCode::OK, Json(json!({})))
 }

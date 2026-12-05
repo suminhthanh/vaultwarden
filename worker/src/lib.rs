@@ -14,6 +14,7 @@ use tower_http::{cors::{Any, CorsLayer}, set_header::SetResponseHeaderLayer};
 use tower_service::Service;
 use worker::*;
 
+mod access;
 mod api;
 mod auth;
 mod config;

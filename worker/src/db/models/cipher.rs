@@ -62,31 +62,21 @@ impl Cipher {
         Ok(stmt.all().await?.results::<Self>()?)
     }
 
-    /// All ciphers visible to a user. A user sees:
-    ///   1. Ciphers they personally own (organization_uuid IS NULL).
-    ///   2. Org-owned ciphers when they're a member with access_all = 1.
-    ///   3. Org-owned ciphers when they're a member assigned to the cipher's
-    ///      collection — directly via `users_collections` or via a group ACL.
-    pub async fn find_visible_to_user(db: &D1Database, user_uuid: &str) -> DbResult<Vec<Self>> {
+    /// Ciphers that belong in the user's sync: their own, plus items of
+    /// organisations where they are confirmed and assigned (see `access`).
+    pub(crate) async fn find_visible(
+        db: &D1Database,
+        access: &crate::access::UserAccess,
+        extras: &crate::api::ciphers::Extras,
+    ) -> DbResult<Vec<Self>> {
         let stmt = db
             .prepare(
-                "SELECT DISTINCT c.* FROM ciphers c \
-                 LEFT JOIN users_organizations m \
-                   ON c.organization_uuid = m.org_uuid AND m.user_uuid = ?1 \
-                 LEFT JOIN ciphers_collections cc ON cc.cipher_uuid = c.uuid \
-                 LEFT JOIN users_collections uc \
-                   ON uc.collection_uuid = cc.collection_uuid AND uc.user_uuid = ?1 \
-                 LEFT JOIN groups_users gu ON gu.users_organizations_uuid = m.uuid \
-                 LEFT JOIN collections_groups cg \
-                   ON cg.groups_uuid = gu.groups_uuid \
-                  AND cg.collections_uuid = cc.collection_uuid \
-                 WHERE c.user_uuid = ?1 \
-                    OR m.access_all = 1 \
-                    OR uc.user_uuid IS NOT NULL \
-                    OR cg.groups_uuid IS NOT NULL",
+                "SELECT c.* FROM ciphers c WHERE c.user_uuid = ?1 OR c.organization_uuid IN \
+                 (SELECT org_uuid FROM users_organizations WHERE user_uuid = ?1 AND status = 2)",
             )
-            .bind(&[JsValue::from_str(user_uuid)])?;
-        Ok(stmt.all().await?.results::<Self>()?)
+            .bind(&[JsValue::from_str(&access.user_uuid)])?;
+        let candidates = stmt.all().await?.results::<Self>()?;
+        Ok(candidates.into_iter().filter(|c| access.in_sync(c, extras.collections(&c.uuid))).collect())
     }
 
     pub async fn find_by_org(db: &D1Database, org_uuid: &str) -> DbResult<Vec<Self>> {

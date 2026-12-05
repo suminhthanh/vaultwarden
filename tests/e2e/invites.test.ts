@@ -146,7 +146,7 @@ describe("phase 5: org invite/accept/confirm", () => {
       `/api/organizations/${orgId}/users/${victimMembership.Id}/accept`,
       authJson(intruder.accessToken, { method: "POST", body: JSON.stringify({}) }),
     );
-    expect(bad.status).toBe(403);
+    expect(bad.status).toBe(400);
   });
 
   it("can't confirm before accept", async () => {

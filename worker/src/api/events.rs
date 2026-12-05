@@ -89,13 +89,8 @@ async fn org_events(
     Path(org_id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<EventQuery>,
 ) -> impl IntoResponse {
-    if Membership::find_by_user_and_org(&state.db, &headers.user.uuid, &org_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return err_json(StatusCode::NOT_FOUND, "Organization not found");
+    if crate::access::require(&state, &headers.user.uuid, &org_id, crate::access::Role::Admin).await.is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "Admin access required");
     }
     let (start, end) = default_event_range(&q);
     list(Event::find_by_org_in_range(&state.db, &org_id, &start, &end).await.unwrap_or_default())
@@ -115,11 +110,7 @@ async fn cipher_events(
     let visible = if let Some(uid) = cipher.user_uuid.as_deref() {
         uid == headers.user.uuid
     } else if let Some(org) = cipher.organization_uuid.as_deref() {
-        Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        crate::access::require(&state, &headers.user.uuid, org, crate::access::Role::Admin).await.is_ok()
     } else {
         false
     };
@@ -137,13 +128,8 @@ async fn member_events(
     Path((org_id, member_id)): Path<(String, String)>,
     axum::extract::Query(q): axum::extract::Query<EventQuery>,
 ) -> impl IntoResponse {
-    if Membership::find_by_user_and_org(&state.db, &headers.user.uuid, &org_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return err_json(StatusCode::NOT_FOUND, "Organization not found");
+    if crate::access::require(&state, &headers.user.uuid, &org_id, crate::access::Role::Admin).await.is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "Admin access required");
     }
     let target = match Membership::find_by_uuid(&state.db, &member_id).await {
         Ok(Some(m)) if m.org_uuid == org_id => m,
@@ -171,7 +157,20 @@ async fn collect_events(
     headers: Headers,
     Json(events): Json<Vec<CollectEvent>>,
 ) -> impl IntoResponse {
+    let access = match crate::access::load_access(&state, &headers.user.uuid).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     for ce in events {
+        // Only accept events about things the caller can actually reach.
+        if ce.org_id.as_deref().is_some_and(|o| access.membership(o).is_none()) {
+            continue;
+        }
+        if let Some(id) = ce.cipher_id.as_deref()
+            && crate::api::ciphers::load_cipher(&state, &access, id).await.is_err()
+        {
+            continue;
+        }
         let mut e = Event::new(ce.atype);
         e.user_uuid = Some(headers.user.uuid.clone());
         e.act_user_uuid = Some(headers.user.uuid.clone());

@@ -205,6 +205,36 @@ impl SendFileClaims {
     }
 }
 
+/// Short-lived token in an attachment download URL, bound to one file.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AttachmentFileClaims {
+    pub nbf: i64,
+    pub exp: i64,
+    pub iss: String,
+    pub sub: String, // cipher uuid
+    pub fid: String, // attachment id
+}
+
+impl AttachmentFileClaims {
+    pub const ISSUER_SUFFIX: &'static str = "|attachment_file";
+
+    pub fn issuer(keys: &JwtKeys) -> String {
+        let domain = keys.login_issuer.trim_end_matches("|login");
+        format!("{domain}{}", Self::ISSUER_SUFFIX)
+    }
+
+    pub fn new(keys: &JwtKeys, cipher_uuid: String, attachment_id: String) -> Self {
+        let now = Utc::now();
+        Self {
+            nbf: now.timestamp(),
+            exp: (now + Duration::minutes(5)).timestamp(),
+            iss: Self::issuer(keys),
+            sub: cipher_uuid,
+            fid: attachment_id,
+        }
+    }
+}
+
 /// JWT used to bind a verify-email link to a specific user. Issued at
 /// /api/accounts/verify-email and consumed at /api/accounts/verify-email-token.
 #[derive(Debug, Serialize, Deserialize)]
