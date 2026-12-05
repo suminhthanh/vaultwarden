@@ -104,6 +104,23 @@ impl CipherCollection {
         Ok(stmt.all().await?.results::<Row>()?.into_iter().map(|r| r.collection_uuid).collect())
     }
 
+    /// Links to collections of the cipher's own organisation only.
+    pub async fn list_by_cipher_same_org(db: &D1Database, cipher_uuid: &str) -> DbResult<Vec<String>> {
+        let stmt = db
+            .prepare(
+                "SELECT cc.collection_uuid FROM ciphers_collections cc \
+                 JOIN ciphers x ON x.uuid = cc.cipher_uuid \
+                 JOIN collections c ON c.uuid = cc.collection_uuid AND c.org_uuid = x.organization_uuid \
+                 WHERE cc.cipher_uuid = ?1",
+            )
+            .bind(&[JsValue::from_str(cipher_uuid)])?;
+        #[derive(serde::Deserialize)]
+        struct Row {
+            collection_uuid: String,
+        }
+        Ok(stmt.all().await?.results::<Row>()?.into_iter().map(|r| r.collection_uuid).collect())
+    }
+
     pub async fn list_by_collection(
         db: &D1Database,
         collection_uuid: &str,

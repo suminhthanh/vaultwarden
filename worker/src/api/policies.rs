@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::access::{self, Role};
 use crate::auth::Headers;
 use crate::db::models::{Group, GroupUser, Membership, OrgPolicy};
 
@@ -91,29 +92,19 @@ fn group_json(g: &Group) -> Value {
     })
 }
 
-async fn require_member(
-    state: &AppState,
-    headers: &Headers,
-    org_id: &str,
-) -> Result<Membership, (StatusCode, Json<Value>)> {
-    Membership::find_by_user_and_org(&state.db, &headers.user.uuid, org_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Organization not found"))
+/// Confirmed membership.
+async fn require_member(state: &AppState, headers: &Headers, org_id: &str) -> Result<Membership, access::Denied> {
+    access::require(state, &headers.user.uuid, org_id, Role::Confirmed).await
 }
 
-async fn require_admin(
-    state: &AppState,
-    headers: &Headers,
-    org_id: &str,
-) -> Result<Membership, (StatusCode, Json<Value>)> {
-    let m = require_member(state, headers, org_id).await?;
-    if m.atype > 1 {
-        // owner=0, admin=1 → ok; user=2 / manager=3 / custom=4 → not authorized.
-        return Err(err(StatusCode::FORBIDDEN, "Admin access required"));
-    }
-    Ok(m)
+/// Confirmed Owner or Admin.
+async fn require_admin(state: &AppState, headers: &Headers, org_id: &str) -> Result<Membership, access::Denied> {
+    access::require(state, &headers.user.uuid, org_id, Role::Admin).await
+}
+
+/// Confirmed Manager or above.
+async fn require_manager(state: &AppState, headers: &Headers, org_id: &str) -> Result<Membership, access::Denied> {
+    access::require(state, &headers.user.uuid, org_id, Role::Manager).await
 }
 
 // --- Policies ---------------------------------------------------------------
@@ -124,7 +115,7 @@ async fn list_policies(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
     let policies = OrgPolicy::find_by_org(&state.db, &org_id).await.unwrap_or_default();
@@ -138,7 +129,7 @@ async fn get_policy(
     headers: Headers,
     Path((org_id, atype)): Path<(String, i32)>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
     match OrgPolicy::find_by_org_and_type(&state.db, &org_id, atype).await {
@@ -231,17 +222,10 @@ async fn master_password_policy(
     }
 }
 
-#[worker::send]
-async fn policies_by_token(
-    AxumState(state): AxumState<AppState>,
-    Path(org_id): Path<String>,
-) -> impl IntoResponse {
-    // Public endpoint — used during registration / SSO. We return the
-    // full policy list; without an invite token we can't restrict by
-    // recipient, so we just gate on the org existing.
-    let policies = OrgPolicy::find_by_org(&state.db, &org_id).await.unwrap_or_default();
-    let data: Vec<Value> = policies.iter().map(policy_json).collect();
-    (StatusCode::OK, Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })))
+// No invite tokens are issued by this port, so there is nothing to
+// authenticate an anonymous caller with: refuse.
+async fn policies_by_token(Path(_org_id): Path<String>) -> impl IntoResponse {
+    err(StatusCode::BAD_REQUEST, "Invalid token")
 }
 
 // --- Groups -----------------------------------------------------------------
@@ -265,11 +249,25 @@ struct GroupBody {
 struct GroupCollectionEntry {
     id: String,
     #[serde(default, rename = "readOnly")]
-    _read_only: bool,
+    read_only: bool,
     #[serde(default, rename = "hidePasswords")]
-    _hide_passwords: bool,
+    hide_passwords: bool,
     #[serde(default)]
-    _manage: bool,
+    manage: bool,
+}
+
+async fn check_group_body(state: &AppState, org_id: &str, body: &GroupBody) -> Result<(), access::Denied> {
+    let cols: Vec<String> = body.collections.iter().flatten().map(|c| c.id.clone()).collect();
+    access::org_collections(state, org_id, &cols).await?;
+    access::org_members(state, org_id, body.users.as_deref().unwrap_or_default()).await?;
+    Ok(())
+}
+
+async fn write_group_collections(state: &AppState, group_id: &str, entries: Vec<GroupCollectionEntry>) {
+    for e in entries {
+        let cg = crate::db::models::CollectionGroup::new(e.id, group_id.to_owned(), e.read_only, e.hide_passwords, e.manage);
+        let _set = cg.set(&state.db).await;
+    }
 }
 
 #[worker::send]
@@ -278,7 +276,7 @@ async fn list_groups(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_manager(&state, &headers, &org_id).await {
         return r;
     }
     let groups = Group::find_by_org(&state.db, &org_id).await.unwrap_or_default();
@@ -292,7 +290,7 @@ async fn list_groups_details(
     headers: Headers,
     Path(org_id): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_manager(&state, &headers, &org_id).await {
         return r;
     }
     let groups = Group::find_by_org(&state.db, &org_id).await.unwrap_or_default();
@@ -349,6 +347,9 @@ async fn post_group(
     if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
+    if let Err(e) = check_group_body(&state, &org_id, &body).await {
+        return e;
+    }
     let mut g = Group::new(org_id.clone(), body.name, body.access_all.unwrap_or(false));
     g.external_id = body.external_id;
     if g.save(&state.db).await.is_err() {
@@ -360,23 +361,7 @@ async fn post_group(
         }
     }
     if let Some(collection_entries) = body.collections {
-        for entry in collection_entries {
-            let bind = [
-                worker::wasm_bindgen::JsValue::from_str(&entry.id),
-                worker::wasm_bindgen::JsValue::from_str(&g.uuid),
-            ];
-            if let Ok(s) = state
-                .db
-                .prepare(
-                    "INSERT OR IGNORE INTO collections_groups \
-                     (collections_uuid, groups_uuid, read_only, hide_passwords) \
-                     VALUES (?1, ?2, 0, 0)",
-                )
-                .bind(&bind)
-            {
-                let _r = s.run().await;
-            }
-        }
+        write_group_collections(&state, &g.uuid, collection_entries).await;
     }
     crate::api::events::log_org_event(
         &state,
@@ -403,7 +388,7 @@ async fn get_group(
     headers: Headers,
     Path((org_id, group_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
     match Group::find_by_uuid(&state.db, &group_id).await {
@@ -418,7 +403,7 @@ async fn get_group_details(
     headers: Headers,
     Path((org_id, group_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
     let g = match Group::find_by_uuid(&state.db, &group_id).await {
@@ -471,6 +456,9 @@ async fn put_group(
     if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
+    if let Err(e) = check_group_body(&state, &org_id, &body).await {
+        return e;
+    }
     let mut g = match Group::find_by_uuid(&state.db, &group_id).await {
         Ok(Some(g)) if g.organizations_uuid == org_id => g,
         _ => return err(StatusCode::NOT_FOUND, "Group not found"),
@@ -502,23 +490,7 @@ async fn put_group(
         {
             let _r = s.run().await;
         }
-        for entry in collection_entries {
-            let bind = [
-                worker::wasm_bindgen::JsValue::from_str(&entry.id),
-                worker::wasm_bindgen::JsValue::from_str(&g.uuid),
-            ];
-            if let Ok(s) = state
-                .db
-                .prepare(
-                    "INSERT OR IGNORE INTO collections_groups \
-                     (collections_uuid, groups_uuid, read_only, hide_passwords) \
-                     VALUES (?1, ?2, 0, 0)",
-                )
-                .bind(&bind)
-            {
-                let _r = s.run().await;
-            }
-        }
+        write_group_collections(&state, &g.uuid, collection_entries).await;
     }
     crate::api::events::log_org_event(
         &state,
@@ -635,7 +607,7 @@ async fn group_users(
     headers: Headers,
     Path((org_id, group_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(r) = require_member(&state, &headers, &org_id).await {
+    if let Err(r) = require_admin(&state, &headers, &org_id).await {
         return r;
     }
     match Group::find_by_uuid(&state.db, &group_id).await {
@@ -664,6 +636,9 @@ async fn set_group_users(
     match Group::find_by_uuid(&state.db, &group_id).await {
         Ok(Some(g)) if g.organizations_uuid == org_id => {}
         _ => return err(StatusCode::NOT_FOUND, "Group not found"),
+    }
+    if let Err(e) = access::org_members(&state, &org_id, &body.0).await {
+        return e;
     }
     // Replace the full set of memberships in the group.
     if let Ok(existing) = GroupUser::list_by_group(&state.db, &group_id).await {
