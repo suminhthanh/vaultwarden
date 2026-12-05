@@ -1787,10 +1787,16 @@ async fn org_export(
         Ok(a) => a,
         Err(e) => return e,
     };
-    let mut ciphers = Vec::new();
-    for c in crate::db::models::Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default() {
-        ciphers.push(crate::api::ciphers::cipher_response(&state, &access, &c).await);
-    }
+    let extras = match crate::api::ciphers::Extras::load(&state, &headers.user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers: Vec<Value> = crate::db::models::Cipher::find_by_org(&state.db, &org_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|c| extras.response(&state, &access, c))
+        .collect();
     let collections = crate::db::models::Collection::find_by_org(&state.db, &org_id).await.unwrap_or_default();
     crate::api::events::log_org_event(
         &state,

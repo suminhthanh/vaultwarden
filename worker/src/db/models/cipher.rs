@@ -64,7 +64,11 @@ impl Cipher {
 
     /// Ciphers that belong in the user's sync: their own, plus items of
     /// organisations where they are confirmed and assigned (see `access`).
-    pub async fn find_visible(db: &D1Database, access: &crate::access::UserAccess) -> DbResult<Vec<Self>> {
+    pub(crate) async fn find_visible(
+        db: &D1Database,
+        access: &crate::access::UserAccess,
+        extras: &crate::api::ciphers::Extras,
+    ) -> DbResult<Vec<Self>> {
         let stmt = db
             .prepare(
                 "SELECT c.* FROM ciphers c WHERE c.user_uuid = ?1 OR c.organization_uuid IN \
@@ -72,18 +76,7 @@ impl Cipher {
             )
             .bind(&[JsValue::from_str(&access.user_uuid)])?;
         let candidates = stmt.all().await?.results::<Self>()?;
-        let mut out = Vec::with_capacity(candidates.len());
-        for c in candidates {
-            let cols = if c.organization_uuid.is_some() {
-                crate::db::models::CipherCollection::list_by_cipher_same_org(db, &c.uuid).await?
-            } else {
-                Vec::new()
-            };
-            if access.in_sync(&c, &cols) {
-                out.push(c);
-            }
-        }
-        Ok(out)
+        Ok(candidates.into_iter().filter(|c| access.in_sync(c, extras.collections(&c.uuid))).collect())
     }
 
     pub async fn find_by_org(db: &D1Database, org_uuid: &str) -> DbResult<Vec<Self>> {

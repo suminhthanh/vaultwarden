@@ -2,7 +2,7 @@ use axum::{Json, Router, extract::State as AxumState, http::StatusCode, response
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::api::ciphers::cipher_response;
+use crate::api::ciphers::Extras;
 use crate::api::collections::collection_to_json_for;
 use crate::api::folders::folder_to_json;
 use crate::api::organizations::membership_json;
@@ -63,7 +63,11 @@ async fn get_sync(AxumState(state): AxumState<AppState>, headers: Headers) -> im
         Ok(a) => a,
         Err(e) => return e,
     };
-    let ciphers = match Cipher::find_visible(&state.db, &access).await {
+    let extras = match Extras::load(&state, &user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers = match Cipher::find_visible(&state.db, &access, &extras).await {
         Ok(c) => c,
         Err(_) => return crate::access::db_error(),
     };
@@ -89,10 +93,7 @@ async fn get_sync(AxumState(state): AxumState<AppState>, headers: Headers) -> im
     }
 
     let folders_json: Vec<Value> = folders.iter().map(folder_to_json).collect();
-    let mut ciphers_json: Vec<Value> = Vec::with_capacity(ciphers.len());
-    for c in &ciphers {
-        ciphers_json.push(cipher_response(&state, &access, c).await);
-    }
+    let ciphers_json: Vec<Value> = ciphers.iter().map(|c| extras.response(&state, &access, c)).collect();
 
     let sends = Send::find_by_user(&state.db, &user.uuid).await.unwrap_or_default();
     let sends_json: Vec<Value> = sends.iter().map(send_json).collect();

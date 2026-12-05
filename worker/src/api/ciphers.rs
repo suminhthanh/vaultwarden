@@ -6,6 +6,8 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use chrono::{SecondsFormat, Utc};
+use std::collections::{HashMap, HashSet};
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -83,7 +85,7 @@ pub(crate) struct CipherData {
     pub id: Option<String>,
     /// `{attachmentId: {fileName, key}}`, sent when attachments are re-keyed.
     #[serde(default)]
-    pub attachments2: Option<std::collections::HashMap<String, AttachmentRekey>>,
+    pub attachments2: Option<HashMap<String, AttachmentRekey>>,
     #[serde(default, rename = "folderId", alias = "folder_id", alias = "folderID")]
     pub folder_id: Option<String>,
     #[serde(default, rename = "organizationId", alias = "organization_id", alias = "organizationID")]
@@ -142,7 +144,7 @@ async fn folder_for_user_cipher(
         return None;
     }
     let user_folders = crate::db::models::Folder::find_by_user(&state.db, user_uuid).await.ok()?;
-    let owned: std::collections::HashSet<String> = user_folders.into_iter().map(|f| f.uuid).collect();
+    let owned: HashSet<String> = user_folders.into_iter().map(|f| f.uuid).collect();
     folder_ids.into_iter().find(|id| owned.contains(id))
 }
 
@@ -158,7 +160,7 @@ async fn set_cipher_folder(
         FolderCipher::list_by_cipher(&state.db, cipher_uuid).await,
         crate::db::models::Folder::find_by_user(&state.db, user_uuid).await,
     ) {
-        let owned: std::collections::HashSet<String> =
+        let owned: HashSet<String> =
             user_folders.into_iter().map(|f| f.uuid).collect();
         for fid in existing.iter().filter(|id| owned.contains(id.as_str())) {
             let _result = FolderCipher::unset(&state.db, cipher_uuid, fid).await;
@@ -309,17 +311,95 @@ async fn load_for_write(
     Ok(loaded)
 }
 
-/// The response for one cipher as seen by `access.user_uuid`.
-pub(crate) async fn cipher_response(state: &AppState, access: &UserAccess, c: &Cipher) -> Value {
-    let cols = cipher_collection_ids(state, c).await;
-    let flags = access.cipher(c, &cols).unwrap_or(Flags { read_only: true, hide_passwords: true, manage: false });
-    let favorite = Favorite::is_favorite(&state.db, &access.user_uuid, &c.uuid).await.unwrap_or(false);
-    let folder = folder_for_user_cipher(state, &access.user_uuid, &c.uuid).await;
-    let mut v = cipher_to_json_with_attachments(state, c, favorite, &access.visible_ids(c, &cols), folder.as_deref()).await;
+/// Everything a cipher response needs beyond the row itself, fetched for all of
+/// a user's candidate ciphers at once: lists must not query D1 per item.
+pub(crate) struct Extras {
+    /// cipher uuid -> collection ids of the cipher's own organisation
+    pub cols: HashMap<String, Vec<String>>,
+    favorites: HashSet<String>,
+    folders: HashMap<String, String>,
+    attachments: HashMap<String, Vec<Attachment>>,
+}
+
+/// Own ciphers and those of organisations where `?1` is confirmed.
+const IN_SCOPE: &str = "(x.user_uuid = ?1 OR x.organization_uuid IN \
+    (SELECT org_uuid FROM users_organizations WHERE user_uuid = ?1 AND status = 2))";
+
+impl Extras {
+    pub async fn load(state: &AppState, user_uuid: &str) -> Result<Self, Denied> {
+        #[derive(Deserialize)]
+        struct Pair {
+            cipher_uuid: String,
+            value: String,
+        }
+        async fn rows<T: serde::de::DeserializeOwned>(state: &AppState, user: &str, sql: String) -> Result<Vec<T>, Denied> {
+            let stmt = state
+                .db
+                .prepare(sql)
+                .bind(&[worker::wasm_bindgen::JsValue::from_str(user)])
+                .map_err(|_| access::db_error())?;
+            stmt.all().await.and_then(|r| r.results::<T>()).map_err(|_| access::db_error())
+        }
+
+        let mut cols: HashMap<String, Vec<String>> = HashMap::new();
+        let sql = format!(
+            "SELECT cc.cipher_uuid AS cipher_uuid, cc.collection_uuid AS value FROM ciphers_collections cc \
+             JOIN ciphers x ON x.uuid = cc.cipher_uuid \
+             JOIN collections c ON c.uuid = cc.collection_uuid AND c.org_uuid = x.organization_uuid WHERE {IN_SCOPE}"
+        );
+        for r in rows::<Pair>(state, user_uuid, sql).await? {
+            cols.entry(r.cipher_uuid).or_default().push(r.value);
+        }
+        let sql = "SELECT cipher_uuid, user_uuid AS value FROM favorites WHERE user_uuid = ?1".to_owned();
+        let favorites = rows::<Pair>(state, user_uuid, sql).await?.into_iter().map(|r| r.cipher_uuid).collect();
+        let sql = "SELECT fc.cipher_uuid AS cipher_uuid, fc.folder_uuid AS value FROM folders_ciphers fc \
+                   JOIN folders f ON f.uuid = fc.folder_uuid WHERE f.user_uuid = ?1"
+            .to_owned();
+        let folders = rows::<Pair>(state, user_uuid, sql).await?.into_iter().map(|r| (r.cipher_uuid, r.value)).collect();
+        let sql = format!("SELECT a.* FROM attachments a JOIN ciphers x ON x.uuid = a.cipher_uuid WHERE {IN_SCOPE}");
+        let mut attachments: HashMap<String, Vec<Attachment>> = HashMap::new();
+        for a in rows::<Attachment>(state, user_uuid, sql).await? {
+            attachments.entry(a.cipher_uuid.clone()).or_default().push(a);
+        }
+        Ok(Self { cols, favorites, folders, attachments })
+    }
+
+    pub fn collections(&self, cipher_uuid: &str) -> &[String] {
+        self.cols.get(cipher_uuid).map_or(&[], Vec::as_slice)
+    }
+
+    /// The response for one cipher as seen by `access.user_uuid`.
+    pub fn response(&self, state: &AppState, access: &UserAccess, c: &Cipher) -> Value {
+        let cols = self.collections(&c.uuid);
+        let attachments = self.attachments.get(&c.uuid).map_or(Value::Null, |rows| {
+            Value::Array(rows.iter().map(|a| crate::api::attachments::attachment_json(state, a)).collect())
+        });
+        let v = cipher_to_json_inner(
+            c,
+            self.favorites.contains(&c.uuid),
+            &access.visible_ids(c, cols),
+            self.folders.get(&c.uuid).map(String::as_str),
+            attachments,
+        );
+        with_flags(v, access, c, cols)
+    }
+}
+
+fn with_flags(mut v: Value, access: &UserAccess, c: &Cipher, cols: &[String]) -> Value {
+    let flags = access.cipher(c, cols).unwrap_or(Flags { read_only: true, hide_passwords: true, manage: false });
     v["Edit"] = json!(flags.write());
     v["ViewPassword"] = json!(!flags.hide_passwords);
     v["permissions"] = json!({ "delete": flags.write(), "restore": flags.write() });
     v
+}
+
+/// The response for a single cipher (use `Extras` for lists).
+pub(crate) async fn cipher_response(state: &AppState, access: &UserAccess, c: &Cipher) -> Value {
+    let cols = cipher_collection_ids(state, c).await;
+    let favorite = Favorite::is_favorite(&state.db, &access.user_uuid, &c.uuid).await.unwrap_or(false);
+    let folder = folder_for_user_cipher(state, &access.user_uuid, &c.uuid).await;
+    let v = cipher_to_json_with_attachments(state, c, favorite, &access.visible_ids(c, &cols), folder.as_deref()).await;
+    with_flags(v, access, c, &cols)
 }
 
 async fn respond(state: &AppState, user_uuid: &str, c: &Cipher) -> (StatusCode, Json<Value>) {
@@ -401,14 +481,15 @@ async fn list_ciphers(
         Ok(a) => a,
         Err(e) => return e,
     };
-    let ciphers = match Cipher::find_visible(&state.db, &access).await {
+    let extras = match Extras::load(&state, &headers.user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers = match Cipher::find_visible(&state.db, &access, &extras).await {
         Ok(c) => c,
         Err(_) => return access::db_error(),
     };
-    let mut data = Vec::with_capacity(ciphers.len());
-    for c in &ciphers {
-        data.push(cipher_response(&state, &access, c).await);
-    }
+    let data: Vec<Value> = ciphers.iter().map(|c| extras.response(&state, &access, c)).collect();
     (
         StatusCode::OK,
         Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })),
@@ -703,8 +784,8 @@ async fn put_cipher_collections(
     };
     // Only the difference to what the caller can see changes; links in
     // collections hidden from them are left alone.
-    let visible: std::collections::HashSet<String> = access.visible_ids(&cipher, &current).into_iter().collect();
-    let posted: std::collections::HashSet<String> = body.collection_ids.iter().cloned().collect();
+    let visible: HashSet<String> = access.visible_ids(&cipher, &current).into_iter().collect();
+    let posted: HashSet<String> = body.collection_ids.iter().cloned().collect();
     let diff: Vec<String> = posted.symmetric_difference(&visible).cloned().collect();
     let cols = match access::org_collections(&state, org_id, &diff).await {
         Ok(c) => c,
@@ -1015,10 +1096,12 @@ async fn list_org_ciphers(
     if !access.full(&org_id) {
         return deny(StatusCode::BAD_REQUEST, "Full organization access required");
     }
-    let mut data = Vec::new();
-    for c in Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default() {
-        data.push(cipher_response(&state, &access, &c).await);
-    }
+    let extras = match Extras::load(&state, &headers.user.uuid).await {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let ciphers = Cipher::find_by_org(&state.db, &org_id).await.unwrap_or_default();
+    let data: Vec<Value> = ciphers.iter().map(|c| extras.response(&state, &access, c)).collect();
     (
         StatusCode::OK,
         Json(json!({ "Object": "list", "Data": data, "ContinuationToken": Value::Null })),
